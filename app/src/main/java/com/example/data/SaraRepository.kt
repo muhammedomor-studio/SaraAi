@@ -8,6 +8,8 @@ import com.example.data.db.MemoryEntry
 import com.example.data.db.MessageDao
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import org.json.JSONArray
+import org.json.JSONObject
 
 class SaraRepository(
     private val memoryDao: MemoryDao,
@@ -44,6 +46,49 @@ class SaraRepository(
     }
 
     suspend fun deleteMemory(id: Long) = memoryDao.deleteById(id)
+
+    suspend fun exportMemoriesAsJson(): String {
+        val all = memoryDao.getAllSnapshot()
+        val array = JSONArray()
+        all.forEach { item ->
+            array.put(
+                JSONObject()
+                    .put("title", item.title)
+                    .put("content", item.content)
+                    .put("category", item.category)
+                    .put("updatedAt", item.updatedAt)
+            )
+        }
+        return JSONObject()
+            .put("app", "Sara")
+            .put("version", 1)
+            .put("exportedAt", System.currentTimeMillis())
+            .put("memories", array)
+            .toString(2)
+    }
+
+    suspend fun importMemoriesFromJson(rawJson: String): Int {
+        val root = JSONObject(rawJson)
+        val array = root.optJSONArray("memories") ?: return 0
+        var count = 0
+        for (i in 0 until array.length()) {
+            val obj = array.optJSONObject(i) ?: continue
+            val content = obj.optString("content").trim()
+            val title = obj.optString("title").trim().ifBlank { content.take(30) }
+            if (title.isBlank() && content.isBlank()) continue
+            val category = MemoryCategory.fromId(obj.optString("category"))
+            memoryDao.insert(
+                MemoryEntry(
+                    title = title,
+                    content = content.ifBlank { title },
+                    category = category.id,
+                    updatedAt = obj.optLong("updatedAt", System.currentTimeMillis())
+                )
+            )
+            count++
+        }
+        return count
+    }
 
     suspend fun appendMessage(
         role: String,

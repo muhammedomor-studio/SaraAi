@@ -2,7 +2,11 @@ package com.example.voice
 
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -32,6 +36,9 @@ class VoiceEngine(private val context: Context) {
     private val _partialTranscript = MutableStateFlow("")
     val partialTranscript: StateFlow<String> = _partialTranscript.asStateFlow()
 
+    private val _audioLevel = MutableStateFlow(0f)
+    val audioLevel: StateFlow<Float> = _audioLevel.asStateFlow()
+
     init {
         tts = TextToSpeech(context.applicationContext) { status ->
             ttsReady = status == TextToSpeech.SUCCESS
@@ -59,6 +66,32 @@ class VoiceEngine(private val context: Context) {
         }
     }
 
+    fun pulseHaptic(enabled: Boolean, strong: Boolean = false) {
+        if (!enabled) return
+        runCatching {
+            val vibrator: Vibrator? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = context.getSystemService(VibratorManager::class.java)
+                vm?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            }
+            if (vibrator?.hasVibrator() == true) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    vibrator.vibrate(
+                        VibrationEffect.createOneShot(
+                            if (strong) 45L else 22L,
+                            if (strong) 180 else 95
+                        )
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    vibrator.vibrate(if (strong) 45L else 22L)
+                }
+            }
+        }
+    }
+
     fun startListening(
         language: AppLanguage,
         onResult: (String) -> Unit,
@@ -78,6 +111,7 @@ class VoiceEngine(private val context: Context) {
 
         stopListening()
         _partialTranscript.value = ""
+        _audioLevel.value = 0f
 
         val recognizer = SpeechRecognizer.createSpeechRecognizer(context.applicationContext)
         speechRecognizer = recognizer
@@ -87,15 +121,23 @@ class VoiceEngine(private val context: Context) {
             }
 
             override fun onBeginningOfSpeech() {}
-            override fun onRmsChanged(rmsdB: Float) {}
+
+            override fun onRmsChanged(rmsdB: Float) {
+                // Normalize typical speech dB range [-2..12] into smooth 0f..1f energy
+                val normalized = ((rmsdB + 2f) / 14f).coerceIn(0f, 1f)
+                _audioLevel.value = normalized
+            }
+
             override fun onBufferReceived(buffer: ByteArray?) {}
 
             override fun onEndOfSpeech() {
                 _isListening.value = false
+                _audioLevel.value = 0f
             }
 
             override fun onError(error: Int) {
                 _isListening.value = false
+                _audioLevel.value = 0f
                 val msg = when (error) {
                     SpeechRecognizer.ERROR_NO_MATCH ->
                         if (language == AppLanguage.BENGALI) "কথা স্পষ্ট বোঝা যায়নি, আবার বলুন।"
@@ -115,6 +157,7 @@ class VoiceEngine(private val context: Context) {
 
             override fun onResults(results: Bundle?) {
                 _isListening.value = false
+                _audioLevel.value = 0f
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 val transcript = matches?.firstOrNull()?.trim().orEmpty()
                 _partialTranscript.value = ""
@@ -150,6 +193,7 @@ class VoiceEngine(private val context: Context) {
         }
         speechRecognizer = null
         _isListening.value = false
+        _audioLevel.value = 0f
     }
 
     fun speak(text: String, language: AppLanguage, speechRate: Float) {

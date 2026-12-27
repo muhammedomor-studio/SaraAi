@@ -17,6 +17,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccessibilityNew
+import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Contacts
@@ -27,8 +29,10 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
@@ -49,9 +53,11 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.example.data.AiProvider
 import com.example.data.AppLanguage
 import com.example.data.AppStrings
 import com.example.data.ConfirmationMode
+import com.example.data.ScreenVisionMode
 import com.example.data.ThemeMode
 import com.example.data.UserPreferences
 import com.example.ui.PermissionsSnapshot
@@ -61,6 +67,7 @@ fun SettingsScreen(
     strings: AppStrings,
     preferences: UserPreferences,
     permissions: PermissionsSnapshot,
+    cooldownCount: Int,
     onSetLanguage: (AppLanguage) -> Unit,
     onSetThemeMode: (ThemeMode, Offset) -> Unit,
     onSetConfirmationMode: (ConfirmationMode) -> Unit,
@@ -68,7 +75,12 @@ fun SettingsScreen(
     onSetConfirmWhatsApp: (Boolean) -> Unit,
     onSetConfirmOpens: (Boolean) -> Unit,
     onSetAutoSpeak: (Boolean) -> Unit,
+    onSetHapticFeedback: (Boolean) -> Unit,
     onSetSpeechRate: (Float) -> Unit,
+    onSetWakeWordEnabled: (Boolean) -> Unit,
+    onSetScreenVisionMode: (ScreenVisionMode) -> Unit,
+    onMovePriority: (AiProvider, Int) -> Unit,
+    onResetCooldowns: () -> Unit,
     onRequestMic: () -> Unit,
     onRequestNotifications: () -> Unit,
     onRequestCall: () -> Unit,
@@ -214,6 +226,7 @@ fun SettingsScreen(
                 Spacer(modifier = Modifier.height(8.dp))
 
                 ToggleRow(strings.autoSpeakLabel, preferences.autoSpeak, onSetAutoSpeak)
+                ToggleRow(strings.hapticsLabel, preferences.hapticFeedback, onSetHapticFeedback)
                 Spacer(modifier = Modifier.height(6.dp))
                 Row(
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -231,6 +244,123 @@ fun SettingsScreen(
                     onValueChange = onSetSpeechRate,
                     valueRange = 0.7f..1.4f
                 )
+            }
+        }
+
+        // Smart Engine: Wake Word, Vision Mode & Fallback Priority
+        item(key = "smart_engine_card") {
+            SettingsCard(title = strings.sectionSmartEngine) {
+                ToggleRow(strings.wakeWordLabel, preferences.wakeWordEnabled, onSetWakeWordEnabled)
+                Text(
+                    text = strings.wakeWordDesc,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Spacer(modifier = Modifier.height(12.dp))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Spacer(modifier = Modifier.height(12.dp))
+
+                Text(
+                    text = strings.visionModeLabel,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    val modes = listOf(
+                        ScreenVisionMode.AUTO to strings.visionModeAuto,
+                        ScreenVisionMode.FULL_IMAGE to strings.visionModeImage,
+                        ScreenVisionMode.TEXT_ONLY to strings.visionModeText
+                    )
+                    modes.forEachIndexed { idx, (mode, label) ->
+                        SegmentedButton(
+                            shape = SegmentedButtonDefaults.itemShape(index = idx, count = modes.size),
+                            selected = preferences.screenVisionMode == mode,
+                            onClick = { onSetScreenVisionMode(mode) },
+                            modifier = Modifier.testTag("settings_vision_${mode.id}")
+                        ) {
+                            Text(label, maxLines = 1)
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = strings.visionModeHint,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Spacer(modifier = Modifier.height(12.dp))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Spacer(modifier = Modifier.height(12.dp))
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = strings.fallbackPriorityTitle,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    TextButton(
+                        onClick = onResetCooldowns,
+                        modifier = Modifier.testTag("settings_reset_cooldowns")
+                    ) {
+                        Text(
+                            if (cooldownCount > 0) "${strings.clearCooldowns} ($cooldownCount)"
+                            else strings.clearCooldowns
+                        )
+                    }
+                }
+                Text(
+                    text = strings.fallbackPriorityDesc,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                preferences.fallbackPriority.forEachIndexed { idx, provider ->
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 3.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp)
+                        ) {
+                            Text(
+                                text = "${idx + 1}. ${provider.displayName}",
+                                style = MaterialTheme.typography.titleSmall,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(
+                                onClick = { onMovePriority(provider, -1) },
+                                enabled = idx > 0
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.ArrowUpward,
+                                    contentDescription = "Move up",
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            IconButton(
+                                onClick = { onMovePriority(provider, 1) },
+                                enabled = idx < preferences.fallbackPriority.lastIndex
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.ArrowDownward,
+                                    contentDescription = "Move down",
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
 

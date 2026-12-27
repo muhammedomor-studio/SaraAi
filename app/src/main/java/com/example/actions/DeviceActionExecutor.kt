@@ -4,8 +4,14 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.media.AudioManager
 import android.net.Uri
+import android.provider.AlarmClock
+import android.provider.CalendarContract
 import android.provider.ContactsContract
+import android.provider.Settings
 import androidx.core.content.ContextCompat
 import com.example.service.SaraAccessibilityService
 import java.net.URLEncoder
@@ -18,7 +24,6 @@ class DeviceActionExecutor(private val context: Context) {
         val cleaned = rawTarget.trim()
         if (cleaned.isBlank()) return cleaned to null
 
-        // Direct phone number input
         val digitsOnly = cleaned.filter { it.isDigit() || it == '+' }
         if (digitsOnly.length >= 6 && digitsOnly.count { it.isDigit() } >= cleaned.count { it.isLetter() }) {
             return cleaned to digitsOnly
@@ -77,7 +82,6 @@ class DeviceActionExecutor(private val context: Context) {
         val (displayName, phone) = resolveContactOrNumber(rawTarget)
         val encodedText = URLEncoder.encode(message.trim(), "UTF-8")
 
-        // If optional Accessibility helper is active, arm one-shot auto-send trigger
         if (SaraAccessibilityService.isRunning && message.isNotBlank()) {
             SaraAccessibilityService.armAutoSendForNextWhatsApp(message.trim())
         }
@@ -95,15 +99,14 @@ class DeviceActionExecutor(private val context: Context) {
         }
         return runCatching {
             context.startActivity(intent)
-            ActionResult(true, "$displayName")
+            ActionResult(true, displayName)
         }.getOrElse {
-            // Fallback without explicit package (supports WhatsApp Business / browser chooser)
             val fallback = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             runCatching {
                 context.startActivity(fallback)
-                ActionResult(true, "$displayName")
+                ActionResult(true, displayName)
             }.getOrElse { err ->
                 ActionResult(false, err.message ?: "WhatsApp not available")
             }
@@ -167,6 +170,134 @@ class DeviceActionExecutor(private val context: Context) {
             ActionResult(true, normalized)
         }.getOrElse {
             ActionResult(false, it.message ?: "Unable to open link")
+        }
+    }
+
+    fun setAlarm(rawTime: String, label: String): ActionResult {
+        val parts = rawTime.trim().split(":")
+        val hour = parts.getOrNull(0)?.filter { it.isDigit() }?.toIntOrNull()?.coerceIn(0, 23) ?: 7
+        val minute = parts.getOrNull(1)?.filter { it.isDigit() }?.toIntOrNull()?.coerceIn(0, 59) ?: 0
+        val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+            putExtra(AlarmClock.EXTRA_HOUR, hour)
+            putExtra(AlarmClock.EXTRA_MINUTES, minute)
+            if (label.isNotBlank()) putExtra(AlarmClock.EXTRA_MESSAGE, label.trim())
+            putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching {
+            context.startActivity(intent)
+            val display = "%02d:%02d".format(hour, minute)
+            ActionResult(true, "Alarm $display${if (label.isNotBlank()) " ($label)" else ""}")
+        }.getOrElse {
+            ActionResult(false, it.message ?: "Unable to set alarm")
+        }
+    }
+
+    fun setTimer(rawSeconds: String, label: String): ActionResult {
+        val seconds = rawSeconds.filter { it.isDigit() }.toIntOrNull()?.coerceAtLeast(1) ?: 60
+        val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
+            putExtra(AlarmClock.EXTRA_LENGTH, seconds)
+            if (label.isNotBlank()) putExtra(AlarmClock.EXTRA_MESSAGE, label.trim())
+            putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching {
+            context.startActivity(intent)
+            ActionResult(true, "Timer ${seconds}s")
+        }.getOrElse {
+            ActionResult(false, it.message ?: "Unable to set timer")
+        }
+    }
+
+    fun setFlashlight(rawState: String): ActionResult {
+        val turnOn = rawState.trim().lowercase() !in listOf("off", "false", "0", "disable", "বন্ধ")
+        return runCatching {
+            val manager = context.getSystemService(CameraManager::class.java)
+            val cameraId = manager.cameraIdList.firstOrNull { id ->
+                manager.getCameraCharacteristics(id)
+                    .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            } ?: return ActionResult(false, "No flashlight available on this device")
+            manager.setTorchMode(cameraId, turnOn)
+            ActionResult(true, if (turnOn) "Flashlight ON" else "Flashlight OFF")
+        }.getOrElse {
+            ActionResult(false, it.message ?: "Unable to control flashlight")
+        }
+    }
+
+    fun adjustVolume(rawDirection: String): ActionResult {
+        val mode = rawDirection.trim().lowercase()
+        val audio = context.getSystemService(AudioManager::class.java)
+        return runCatching {
+            when (mode) {
+                "mute", "silent", "off" -> {
+                    audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, AudioManager.FLAG_SHOW_UI)
+                    ActionResult(true, "Volume muted")
+                }
+                "max", "full" -> {
+                    val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                    audio.setStreamVolume(AudioManager.STREAM_MUSIC, max, AudioManager.FLAG_SHOW_UI)
+                    ActionResult(true, "Volume set to max")
+                }
+                "down", "lower", "decrease" -> {
+                    audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+                    ActionResult(true, "Volume decreased")
+                }
+                else -> {
+                    audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+                    ActionResult(true, "Volume increased")
+                }
+            }
+        }.getOrElse {
+            ActionResult(false, it.message ?: "Unable to adjust volume")
+        }
+    }
+
+    fun createCalendarEvent(title: String, description: String): ActionResult {
+        val startMillis = System.currentTimeMillis() + 60 * 60 * 1000L
+        val intent = Intent(Intent.ACTION_INSERT).apply {
+            data = CalendarContract.Events.CONTENT_URI
+            putExtra(CalendarContract.Events.TITLE, title.trim().ifBlank { "Sara Event" })
+            if (description.isNotBlank()) putExtra(CalendarContract.Events.DESCRIPTION, description.trim())
+            putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, startMillis)
+            putExtra(CalendarContract.EXTRA_EVENT_END_TIME, startMillis + 60 * 60 * 1000L)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching {
+            context.startActivity(intent)
+            ActionResult(true, "Calendar: ${title.trim()}")
+        }.getOrElse {
+            ActionResult(false, it.message ?: "Unable to open calendar")
+        }
+    }
+
+    fun openAppByName(rawName: String): ActionResult {
+        val name = rawName.trim().lowercase()
+        val intent = when {
+            name.contains("setting") -> Intent(Settings.ACTION_SETTINGS)
+            name.contains("wifi") || name.contains("wi-fi") -> Intent(Settings.ACTION_WIFI_SETTINGS)
+            name.contains("bluetooth") -> Intent(Settings.ACTION_BLUETOOTH_SETTINGS)
+            name.contains("clock") || name.contains("alarm") -> Intent(AlarmClock.ACTION_SHOW_ALARMS)
+            name.contains("calculator") || name.contains("calc") ->
+                Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_CALCULATOR)
+            name.contains("calendar") ->
+                Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_CALENDAR)
+            name.contains("email") || name.contains("gmail") ->
+                Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_EMAIL)
+            name.contains("map") -> Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0"))
+            name.contains("camera") -> Intent(android.provider.MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)
+            name.contains("youtube") -> context.packageManager.getLaunchIntentForPackage("com.google.android.youtube")
+            name.contains("whatsapp") -> context.packageManager.getLaunchIntentForPackage("com.whatsapp")
+            name.contains("chrome") || name.contains("browser") ->
+                Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com"))
+            else -> null
+        } ?: return ActionResult(false, "Could not find app \"$rawName\"")
+
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return runCatching {
+            context.startActivity(intent)
+            ActionResult(true, "Opened $rawName")
+        }.getOrElse {
+            ActionResult(false, it.message ?: "Unable to open $rawName")
         }
     }
 }

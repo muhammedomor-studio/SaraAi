@@ -40,6 +40,15 @@ enum class AiProvider(
     companion object {
         fun fromId(id: String?): AiProvider =
             entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: GEMINI
+
+        fun parsePriorityOrder(raw: String?): List<AiProvider> {
+            val parsed = raw
+                ?.split(",")
+                ?.mapNotNull { token -> entries.firstOrNull { it.id == token.trim() } }
+                ?.distinct()
+                .orEmpty()
+            return (parsed + entries.filterNot { it in parsed })
+        }
     }
 }
 
@@ -73,6 +82,17 @@ enum class ConfirmationMode(val id: String) {
     }
 }
 
+enum class ScreenVisionMode(val id: String) {
+    AUTO("auto"),
+    FULL_IMAGE("full_image"),
+    TEXT_ONLY("text_only");
+
+    companion object {
+        fun fromId(id: String?): ScreenVisionMode =
+            entries.firstOrNull { it.id == id } ?: AUTO
+    }
+}
+
 enum class MemoryCategory(val id: String) {
     PROFILE("profile"),
     PREFERENCE("preference"),
@@ -100,7 +120,13 @@ enum class ActionType(val id: String) {
     YOUTUBE("youtube"),
     SEARCH("search"),
     OPEN_URL("open_url"),
-    SAVE_MEMORY("save_memory");
+    SAVE_MEMORY("save_memory"),
+    SET_ALARM("set_alarm"),
+    SET_TIMER("set_timer"),
+    FLASHLIGHT("flashlight"),
+    VOLUME("volume"),
+    CALENDAR_EVENT("calendar_event"),
+    OPEN_APP("open_app");
 
     companion object {
         fun fromId(id: String?): ActionType =
@@ -116,8 +142,12 @@ data class UserPreferences(
     val confirmWhatsApp: Boolean = true,
     val confirmOpens: Boolean = false,
     val activeProvider: AiProvider = AiProvider.GEMINI,
+    val fallbackPriority: List<AiProvider> = listOf(AiProvider.GEMINI, AiProvider.OPENAI, AiProvider.CLAUDE),
     val autoSpeak: Boolean = true,
     val speechRate: Float = 1.0f,
+    val hapticFeedback: Boolean = true,
+    val wakeWordEnabled: Boolean = false,
+    val screenVisionMode: ScreenVisionMode = ScreenVisionMode.AUTO,
     val floatingEnabled: Boolean = false,
     val screenVisionEnabled: Boolean = false
 )
@@ -153,12 +183,6 @@ data class PendingActionConfirmation(
     val rawTarget: String,
     val messageBody: String = "",
     val spokenIntro: String = ""
-)
-
-data class PermissionItemState(
-    val key: String,
-    val granted: Boolean,
-    val isSpecialSetting: Boolean = false
 )
 
 enum class AppTab(val route: String) {

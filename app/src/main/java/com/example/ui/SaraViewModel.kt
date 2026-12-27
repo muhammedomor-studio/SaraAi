@@ -2,6 +2,7 @@ package com.example.ui
 
 import android.app.Application
 import android.content.Intent
+import android.net.Uri
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -18,6 +19,7 @@ import com.example.data.ConnectionStatus
 import com.example.data.MemoryCategory
 import com.example.data.PendingActionConfirmation
 import com.example.data.ProviderKeyState
+import com.example.data.ScreenVisionMode
 import com.example.data.StringsProvider
 import com.example.data.ThemeMode
 import com.example.data.UserPreferences
@@ -28,6 +30,7 @@ import com.example.data.db.MemoryEntry
 import com.example.service.SaraForegroundService
 import com.example.service.ScreenCaptureConsentActivity
 import com.example.voice.VoiceEngine
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -37,6 +40,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class PermissionsSnapshot(
     val mic: Boolean = false,
@@ -72,6 +76,7 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
     val isFloatingRunning: StateFlow<Boolean> = SaraForegroundService.isRunning
     val isVisionActive: StateFlow<Boolean> = SaraForegroundService.isVisionActive
     val partialTranscript: StateFlow<String> = voiceEngine.partialTranscript
+    val audioLevel: StateFlow<Float> = voiceEngine.audioLevel
 
     private val _selectedTab = MutableStateFlow(AppTab.HOME)
     val selectedTab: StateFlow<AppTab> = _selectedTab.asStateFlow()
@@ -88,11 +93,15 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
     private val _permissions = MutableStateFlow(PermissionsSnapshot())
     val permissions: StateFlow<PermissionsSnapshot> = _permissions.asStateFlow()
 
-    private val _toastEvent = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    private val _cooldownCount = MutableStateFlow(0)
+    val cooldownCount: StateFlow<Int> = _cooldownCount.asStateFlow()
+
+    private val _toastEvent = MutableSharedFlow<String>(extraBufferCapacity = 6)
     val toastEvent: SharedFlow<String> = _toastEvent.asSharedFlow()
 
     init {
         refreshPermissions()
+        refreshCooldownCount()
         viewModelScope.launch {
             voiceEngine.isListening.collect { listening ->
                 if (listening) {
@@ -115,6 +124,7 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectTab(tab: AppTab) {
         _selectedTab.value = tab
+        if (tab == AppTab.SETTINGS) refreshCooldownCount()
     }
 
     fun refreshPermissions() {
@@ -128,9 +138,16 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    fun refreshCooldownCount() {
+        _cooldownCount.value = MultiProviderAiClient.activeCooldownCount()
+    }
+
     // ---- Preferences ----
     fun setLanguage(language: AppLanguage) {
-        viewModelScope.launch { repository.preferencesRepo.setLanguage(language) }
+        viewModelScope.launch {
+            repository.preferencesRepo.setLanguage(language)
+            notifyServiceRefreshWakeWord()
+        }
     }
 
     fun setThemeMode(mode: ThemeMode) {
@@ -161,8 +178,49 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { repository.preferencesRepo.setAutoSpeak(value) }
     }
 
+    fun setHapticFeedback(value: Boolean) {
+        viewModelScope.launch { repository.preferencesRepo.setHapticFeedback(value) }
+    }
+
     fun setSpeechRate(rate: Float) {
         viewModelScope.launch { repository.preferencesRepo.setSpeechRate(rate) }
+    }
+
+    fun setScreenVisionMode(mode: ScreenVisionMode) {
+        viewModelScope.launch { repository.preferencesRepo.setScreenVisionMode(mode) }
+    }
+
+    fun setWakeWordEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.preferencesRepo.setWakeWordEnabled(enabled)
+            notifyServiceRefreshWakeWord()
+        }
+    }
+
+    fun moveFallbackPriority(provider: AiProvider, delta: Int) {
+        val current = preferences.value.fallbackPriority.toMutableList()
+        val index = current.indexOf(provider)
+        val target = (index + delta).coerceIn(0, current.lastIndex)
+        if (index < 0 || index == target) return
+        current.removeAt(index)
+        current.add(target, provider)
+        viewModelScope.launch { repository.preferencesRepo.setFallbackPriority(current) }
+    }
+
+    fun resetCooldowns() {
+        MultiProviderAiClient.clearAllCooldowns()
+        _cooldownCount.value = 0
+        val strings = StringsProvider.forLanguage(preferences.value.language)
+        _toastEvent.tryEmit(strings.cooldownClearedToast)
+    }
+
+    private fun notifyServiceRefreshWakeWord() {
+        if (SaraForegroundService.isRunning.value) {
+            val intent = Intent(app, SaraForegroundService::class.java).apply {
+                action = SaraForegroundService.ACTION_REFRESH_WAKE_WORD
+            }
+            app.startService(intent)
+        }
     }
 
     // ---- Vault / BYOK Keys ----
@@ -195,6 +253,8 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val result = aiClient.testConnection(provider, key, model)
             result.onSuccess { msg ->
+                MultiProviderAiClient.clearModelCooldown(provider, model)
+                refreshCooldownCount()
                 repository.keyVault.updateConnectionStatus(provider, ConnectionStatus.Success(msg))
             }.onFailure { err ->
                 repository.keyVault.updateConnectionStatus(
@@ -205,7 +265,7 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // ---- Memory CRUD ----
+    // ---- Memory CRUD & Backup ----
     fun saveMemory(title: String, content: String, category: MemoryCategory, id: Long = 0L) {
         if (title.isBlank() && content.isBlank()) return
         viewModelScope.launch {
@@ -220,6 +280,42 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteMemory(id: Long) {
         viewModelScope.launch { repository.deleteMemory(id) }
+    }
+
+    fun exportMemoriesToUri(uri: Uri) {
+        val strings = StringsProvider.forLanguage(preferences.value.language)
+        viewModelScope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching {
+                    val json = repository.exportMemoriesAsJson()
+                    app.contentResolver.openOutputStream(uri)?.use { stream ->
+                        stream.write(json.toByteArray(Charsets.UTF_8))
+                    } ?: error("Cannot write file")
+                }
+            }
+            _toastEvent.tryEmit(
+                if (outcome.isSuccess) strings.backupExportedToast else strings.backupFailedToast
+            )
+        }
+    }
+
+    fun importMemoriesFromUri(uri: Uri) {
+        val strings = StringsProvider.forLanguage(preferences.value.language)
+        viewModelScope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching {
+                    val raw = app.contentResolver.openInputStream(uri)?.bufferedReader()?.use {
+                        it.readText()
+                    } ?: error("Cannot read file")
+                    repository.importMemoriesFromJson(raw)
+                }
+            }
+            outcome.onSuccess { count ->
+                _toastEvent.tryEmit("${strings.backupImportedToast} $count")
+            }.onFailure {
+                _toastEvent.tryEmit(strings.backupFailedToast)
+            }
+        }
     }
 
     fun clearConversation() {
@@ -279,12 +375,19 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
 
     // ---- Voice & Command Handling ----
     fun onOrbTapped() {
+        val prefs = preferences.value
         when (_voiceState.value) {
-            VoiceState.LISTENING -> voiceEngine.stopListening()
-            VoiceState.SPEAKING -> voiceEngine.stopSpeaking()
+            VoiceState.LISTENING -> {
+                voiceEngine.pulseHaptic(prefs.hapticFeedback)
+                voiceEngine.stopListening()
+            }
+            VoiceState.SPEAKING -> {
+                voiceEngine.pulseHaptic(prefs.hapticFeedback)
+                voiceEngine.stopSpeaking()
+            }
             VoiceState.THINKING -> Unit
             VoiceState.IDLE, VoiceState.ERROR -> {
-                val prefs = preferences.value
+                voiceEngine.pulseHaptic(prefs.hapticFeedback, strong = true)
                 _statusHint.value = null
                 voiceEngine.startListening(
                     language = prefs.language,
@@ -304,7 +407,6 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
 
         val prefs = preferences.value
         val strings = StringsProvider.forLanguage(prefs.language)
-        val config = repository.keyVault.getConfig(prefs.activeProvider)
 
         viewModelScope.launch {
             repository.appendMessage("user", query)
@@ -329,6 +431,7 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
 
             val result = aiClient.askWithFallback(
                 preferredProvider = prefs.activeProvider,
+                priorityOrder = prefs.fallbackPriority,
                 allConfigs = allConfigs,
                 language = prefs.language,
                 userPrompt = query,
@@ -342,6 +445,7 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             )
+            refreshCooldownCount()
 
             result.onSuccess { outcome ->
                 val reply = outcome.reply
@@ -355,15 +459,14 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
                     text = reply.spokenReply,
                     providerName = providerBadge
                 )
-                if (outcome.usedFallback) {
-                    _statusHint.value = if (prefs.language == AppLanguage.BENGALI) {
+                _statusHint.value = if (outcome.usedFallback) {
+                    if (prefs.language == AppLanguage.BENGALI) {
                         "উত্তর দিয়েছে: ${outcome.usedProvider.displayName} (${outcome.usedModel})"
                     } else {
                         "Answered by ${outcome.usedProvider.displayName} (${outcome.usedModel})"
                     }
-                } else {
-                    _statusHint.value = null
-                }
+                } else null
+
                 if (prefs.autoSpeak) {
                     voiceEngine.speak(reply.spokenReply, prefs.language, prefs.speechRate)
                 } else {
@@ -437,7 +540,7 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
                     executeConfirmedAction(ActionType.WHATSAPP, target, messageBody)
                 }
             }
-            ActionType.YOUTUBE, ActionType.SEARCH, ActionType.OPEN_URL -> {
+            ActionType.YOUTUBE, ActionType.SEARCH, ActionType.OPEN_URL, ActionType.OPEN_APP -> {
                 val shouldConfirm = prefs.confirmationMode == ConfirmationMode.ASK_FIRST && prefs.confirmOpens
                 if (shouldConfirm) {
                     _pendingConfirmation.value = PendingActionConfirmation(
@@ -449,6 +552,10 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     executeConfirmedAction(actionType, target, "")
                 }
+            }
+            ActionType.SET_ALARM, ActionType.SET_TIMER, ActionType.FLASHLIGHT,
+            ActionType.VOLUME, ActionType.CALENDAR_EVENT -> {
+                executeConfirmedAction(actionType, target, messageBody)
             }
         }
     }
@@ -482,6 +589,12 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
             ActionType.YOUTUBE -> actionExecutor.playYouTube(target)
             ActionType.SEARCH -> actionExecutor.searchBrowser(target)
             ActionType.OPEN_URL -> actionExecutor.openUrl(target)
+            ActionType.SET_ALARM -> actionExecutor.setAlarm(target, messageBody)
+            ActionType.SET_TIMER -> actionExecutor.setTimer(target, messageBody)
+            ActionType.FLASHLIGHT -> actionExecutor.setFlashlight(target)
+            ActionType.VOLUME -> actionExecutor.adjustVolume(target)
+            ActionType.CALENDAR_EVENT -> actionExecutor.createCalendarEvent(target, messageBody)
+            ActionType.OPEN_APP -> actionExecutor.openAppByName(target)
             else -> return
         }
         val statusLabel = if (result.success) {

@@ -17,6 +17,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.InterruptedIOException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 data class AssistantCallOutcome(
@@ -83,13 +84,13 @@ class MultiProviderAiClient {
     }
 
     /**
-     * Tries the user's selected provider + model first.
-     * If that model is busy, rate-limited, overloaded, timed out, or unavailable,
-     * automatically cycles through alternate models of the same provider and then
-     * every other configured provider until one responds successfully.
+     * Tries the user's selected provider + model first, then alternates following
+     * the custom fallback priority order. Any model returning busy/rate-limited/timeout
+     * enters a 2-minute cooldown so subsequent requests jump straight to healthy models.
      */
     suspend fun askWithFallback(
         preferredProvider: AiProvider,
+        priorityOrder: List<AiProvider>,
         allConfigs: Map<AiProvider, ProviderKeyState>,
         language: AppLanguage,
         userPrompt: String,
@@ -98,17 +99,26 @@ class MultiProviderAiClient {
         imageBase64Jpeg: String? = null,
         onTryingFallback: ((AiProvider, String) -> Unit)? = null
     ): Result<AssistantCallOutcome> = withContext(Dispatchers.IO) {
-        val candidates = buildCandidateQueue(preferredProvider, allConfigs)
+        val candidates = buildCandidateQueue(preferredProvider, priorityOrder, allConfigs)
         if (candidates.isEmpty()) {
             return@withContext Result.failure(
                 IllegalStateException("No API key configured for any AI provider.")
             )
         }
 
+        val now = System.currentTimeMillis()
+        // Prefer candidates NOT currently in cooldown; if all are cooling down, still try them all.
+        val healthyCandidates = candidates.filter { !isInCooldown(it.provider, it.model, now) }
+        val orderedAttempts = if (healthyCandidates.isNotEmpty()) {
+            healthyCandidates + candidates.filter { isInCooldown(it.provider, it.model, now) }
+        } else {
+            candidates
+        }
+
         val errors = mutableListOf<String>()
 
-        for ((index, candidate) in candidates.withIndex()) {
-            val isFallback = index > 0
+        for ((index, candidate) in orderedAttempts.withIndex()) {
+            val isFallback = index > 0 || candidate.provider != preferredProvider
             if (isFallback) {
                 withContext(Dispatchers.Main) {
                     onTryingFallback?.invoke(candidate.provider, candidate.model)
@@ -127,6 +137,7 @@ class MultiProviderAiClient {
             )
 
             if (attempt.isSuccess) {
+                clearModelCooldown(candidate.provider, candidate.model)
                 return@withContext Result.success(
                     AssistantCallOutcome(
                         reply = attempt.getOrThrow(),
@@ -140,11 +151,8 @@ class MultiProviderAiClient {
                 val err = attempt.exceptionOrNull()
                 val msg = err?.message ?: "Unknown error"
                 errors.add("${candidate.provider.displayName}/${candidate.model}: $msg")
-
-                // Only stop immediately on auth failure for a single key? Still continue to other providers!
-                if (!shouldFallbackOnError(err, msg) && candidate.provider == preferredProvider && index == 0) {
-                    // Skip remaining models on same provider if API key itself is invalid
-                    continue
+                if (shouldCooldownOnError(err, msg)) {
+                    markCooldown(candidate.provider, candidate.model)
                 }
             }
         }
@@ -164,11 +172,12 @@ class MultiProviderAiClient {
 
     private fun buildCandidateQueue(
         preferredProvider: AiProvider,
+        priorityOrder: List<AiProvider>,
         allConfigs: Map<AiProvider, ProviderKeyState>
     ): List<ModelCandidate> {
         val queue = mutableListOf<ModelCandidate>()
-        val orderedProviders = listOf(preferredProvider) +
-            AiProvider.entries.filter { it != preferredProvider }
+        val orderedProviders = (listOf(preferredProvider) + priorityOrder + AiProvider.entries)
+            .distinct()
 
         for (provider in orderedProviders) {
             val config = allConfigs[provider] ?: continue
@@ -187,7 +196,7 @@ class MultiProviderAiClient {
         return queue
     }
 
-    private fun shouldFallbackOnError(error: Throwable?, message: String): Boolean {
+    private fun shouldCooldownOnError(error: Throwable?, message: String): Boolean {
         if (error is InterruptedIOException) return true
         val lower = message.lowercase()
         val busyMarkers = listOf(
@@ -267,20 +276,26 @@ class MultiProviderAiClient {
             Always respond ONLY with a valid JSON object matching this exact schema (no markdown fences):
             {
               "reply": "Short natural message to speak and show to the user",
-              "action": "none | call | whatsapp | youtube | search | open_url | save_memory",
-              "target": "Contact name/number for call or whatsapp, search query for youtube/search, https URL for open_url, or memory content for save_memory",
-              "message": "Message text when action is whatsapp; empty otherwise",
+              "action": "none | call | whatsapp | youtube | search | open_url | save_memory | set_alarm | set_timer | flashlight | volume | calendar_event | open_app",
+              "target": "Target value matching the action rules below",
+              "message": "Optional message text/label/duration",
               "memory_title": "Short title when action is save_memory; empty otherwise",
               "memory_category": "profile | preference | note | fact"
             }
 
             Action rules:
-            - Use "call" when the user wants to phone/call someone.
-            - Use "whatsapp" when the user asks to send a WhatsApp message (put recipient in target, text in message).
-            - Use "youtube" when the user wants to play a song/video on YouTube.
-            - Use "search" when the user asks to search Google/web/browser.
-            - Use "open_url" only for explicit valid https:// website URLs.
-            - Use "save_memory" when the user says remember/note/save a personal fact or preference (put fact in target).
+            - "call": target = contact name or phone number.
+            - "whatsapp": target = recipient name/number, message = message text.
+            - "youtube": target = song or video query.
+            - "search": target = web search query.
+            - "open_url": target = explicit https:// URL.
+            - "save_memory": target = fact to remember, memory_title = short label.
+            - "set_alarm": target = 24-hour HH:MM (e.g. "07:30"), message = alarm label.
+            - "set_timer": target = duration in seconds (e.g. "300"), message = timer label.
+            - "flashlight": target = "on" or "off".
+            - "volume": target = "up", "down", "mute", or "max".
+            - "calendar_event": target = event title, message = optional description.
+            - "open_app": target = app name (e.g. "calculator", "camera", "settings", "maps", "clock", "chrome", "gmail", "whatsapp", "youtube").
             - Otherwise use "none".
         """.trimIndent()
     }
@@ -520,5 +535,39 @@ class MultiProviderAiClient {
         }
 
         return ParsedAssistantReply(spokenReply = cleaned.ifBlank { "Done." })
+    }
+
+    companion object {
+        private const val COOLDOWN_DURATION_MS = 120_000L
+        private val cooldownUntilMap = ConcurrentHashMap<String, Long>()
+
+        private fun key(provider: AiProvider, model: String) = "${provider.id}:$model"
+
+        fun isInCooldown(provider: AiProvider, model: String, now: Long = System.currentTimeMillis()): Boolean {
+            val expiry = cooldownUntilMap[key(provider, model)] ?: return false
+            if (now >= expiry) {
+                cooldownUntilMap.remove(key(provider, model))
+                return false
+            }
+            return true
+        }
+
+        fun markCooldown(provider: AiProvider, model: String) {
+            cooldownUntilMap[key(provider, model)] = System.currentTimeMillis() + COOLDOWN_DURATION_MS
+        }
+
+        fun clearModelCooldown(provider: AiProvider, model: String) {
+            cooldownUntilMap.remove(key(provider, model))
+        }
+
+        fun clearAllCooldowns() {
+            cooldownUntilMap.clear()
+        }
+
+        fun activeCooldownCount(): Int {
+            val now = System.currentTimeMillis()
+            cooldownUntilMap.entries.removeIf { now >= it.value }
+            return cooldownUntilMap.size
+        }
     }
 }

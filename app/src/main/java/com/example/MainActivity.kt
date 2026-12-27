@@ -105,6 +105,8 @@ private fun SaraAppRoot(viewModel: SaraViewModel) {
     val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
     val voiceState by viewModel.voiceState.collectAsStateWithLifecycle()
     val partialTranscript by viewModel.partialTranscript.collectAsStateWithLifecycle()
+    val audioLevel by viewModel.audioLevel.collectAsStateWithLifecycle()
+    val cooldownCount by viewModel.cooldownCount.collectAsStateWithLifecycle()
     val statusHint by viewModel.statusHint.collectAsStateWithLifecycle()
     val pendingConfirmation by viewModel.pendingConfirmation.collectAsStateWithLifecycle()
     val permissions by viewModel.permissions.collectAsStateWithLifecycle()
@@ -113,6 +115,18 @@ private fun SaraAppRoot(viewModel: SaraViewModel) {
 
     val strings = remember(preferences.language) { StringsProvider.forLanguage(preferences.language) }
     val snackbarHostState = remember { SnackbarHostState() }
+
+    val exportBackupLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) viewModel.exportMemoriesToUri(uri)
+    }
+
+    val importBackupLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) viewModel.importMemoriesFromUri(uri)
+    }
 
     val micLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -248,6 +262,7 @@ private fun SaraAppRoot(viewModel: SaraViewModel) {
                                     preferences = preferences,
                                     isActiveKeyConfigured = hasAnyConfiguredKey,
                                     voiceState = voiceState,
+                                    audioLevel = audioLevel,
                                     partialTranscript = partialTranscript,
                                     statusHint = statusHint,
                                     messages = messages,
@@ -263,6 +278,12 @@ private fun SaraAppRoot(viewModel: SaraViewModel) {
                                     onSendPrompt = viewModel::sendPrompt,
                                     onToggleFloating = viewModel::toggleFloatingCapsule,
                                     onToggleVision = viewModel::toggleScreenVision,
+                                    onToggleWakeWord = {
+                                        if (!preferences.wakeWordEnabled && !PermissionHelper.hasMicPermission(context)) {
+                                            micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                        }
+                                        viewModel.setWakeWordEnabled(!preferences.wakeWordEnabled)
+                                    },
                                     onOpenVault = { viewModel.selectTab(AppTab.VAULT) },
                                     onToggleTheme = { origin ->
                                         val next = if (preferences.themeMode == ThemeMode.DARK) {
@@ -280,7 +301,9 @@ private fun SaraAppRoot(viewModel: SaraViewModel) {
                                     memories = memories,
                                     actionLogs = actionLogs,
                                     onSaveMemory = viewModel::saveMemory,
-                                    onDeleteMemory = viewModel::deleteMemory
+                                    onDeleteMemory = viewModel::deleteMemory,
+                                    onExportBackup = { exportBackupLauncher.launch("sara_memories_backup.json") },
+                                    onImportBackup = { importBackupLauncher.launch(arrayOf("application/json", "*/*")) }
                                 )
 
                                 AppTab.VAULT -> VaultScreen(
@@ -297,6 +320,7 @@ private fun SaraAppRoot(viewModel: SaraViewModel) {
                                     strings = strings,
                                     preferences = preferences,
                                     permissions = permissions,
+                                    cooldownCount = cooldownCount,
                                     onSetLanguage = viewModel::setLanguage,
                                     onSetThemeMode = switchThemeWithReveal,
                                     onSetConfirmationMode = viewModel::setConfirmationMode,
@@ -304,7 +328,17 @@ private fun SaraAppRoot(viewModel: SaraViewModel) {
                                     onSetConfirmWhatsApp = viewModel::setConfirmWhatsApp,
                                     onSetConfirmOpens = viewModel::setConfirmOpens,
                                     onSetAutoSpeak = viewModel::setAutoSpeak,
+                                    onSetHapticFeedback = viewModel::setHapticFeedback,
                                     onSetSpeechRate = viewModel::setSpeechRate,
+                                    onSetWakeWordEnabled = { enabled ->
+                                        if (enabled && !PermissionHelper.hasMicPermission(context)) {
+                                            micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                        }
+                                        viewModel.setWakeWordEnabled(enabled)
+                                    },
+                                    onSetScreenVisionMode = viewModel::setScreenVisionMode,
+                                    onMovePriority = viewModel::moveFallbackPriority,
+                                    onResetCooldowns = viewModel::resetCooldowns,
                                     onRequestMic = { micLauncher.launch(Manifest.permission.RECORD_AUDIO) },
                                     onRequestNotifications = {
                                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

@@ -45,7 +45,9 @@ import com.example.data.AppLanguage
 import com.example.data.ConfirmationMode
 import com.example.data.MemoryCategory
 import com.example.data.SaraRepository
+import com.example.data.ScreenVisionMode
 import com.example.voice.VoiceEngine
+import com.example.voice.WakeWordController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -72,6 +74,7 @@ class SaraForegroundService : Service() {
     private lateinit var repository: SaraRepository
     private lateinit var actionExecutor: DeviceActionExecutor
     private lateinit var voiceEngine: VoiceEngine
+    private lateinit var wakeWordController: WakeWordController
     private val aiClient = MultiProviderAiClient()
 
     private var capsuleRoot: LinearLayout? = null
@@ -81,6 +84,7 @@ class SaraForegroundService : Service() {
     private var replyText: TextView? = null
     private var expandedRow: LinearLayout? = null
     private var isExpanded = false
+    private var isVisionPaused = false
 
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
@@ -93,6 +97,17 @@ class SaraForegroundService : Service() {
         repository = app.repository
         actionExecutor = DeviceActionExecutor(this)
         voiceEngine = VoiceEngine(this)
+        wakeWordController = WakeWordController(this) { trailingCommand ->
+            scope.launch {
+                val prefs = repository.preferences.first()
+                voiceEngine.pulseHaptic(prefs.hapticFeedback, strong = true)
+                if (trailingCommand.isNotBlank()) {
+                    processBackgroundQuery(trailingCommand)
+                } else {
+                    triggerVoiceQueryFromOverlay()
+                }
+            }
+        }
 
         createNotificationChannel()
         startForegroundSafe(includeProjection = false)
@@ -101,6 +116,7 @@ class SaraForegroundService : Service() {
         if (PermissionHelper.hasOverlayPermission(this)) {
             showFloatingCapsule()
         }
+        syncWakeWordState()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -127,10 +143,14 @@ class SaraForegroundService : Service() {
             ACTION_SPEAK_NOW -> {
                 triggerVoiceQueryFromOverlay()
             }
+            ACTION_REFRESH_WAKE_WORD -> {
+                syncWakeWordState()
+            }
             else -> {
                 if (capsuleRoot == null && PermissionHelper.hasOverlayPermission(this)) {
                     showFloatingCapsule()
                 }
+                syncWakeWordState()
             }
         }
         return START_STICKY
@@ -287,6 +307,7 @@ class SaraForegroundService : Service() {
         }
         actionsRow.addView(buildActionChip("Speak") { triggerVoiceQueryFromOverlay() })
         actionsRow.addView(buildActionChip("Vision") { toggleScreenVisionFromOverlay() })
+        actionsRow.addView(buildActionChip("Pause") { toggleVisionPause() })
         actionsRow.addView(buildActionChip("Open") {
             val openIntent = Intent(this, MainActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -551,13 +572,40 @@ class SaraForegroundService : Service() {
         }
     }
 
+    private fun toggleVisionPause() {
+        if (!isVisionActive.value) {
+            showMiniReply("Screen Share is currently off.")
+            return
+        }
+        isVisionPaused = !isVisionPaused
+        statusLabel?.text = when {
+            isVisionPaused -> "Sara • Paused"
+            isVisionActive.value -> "Sara • Vision"
+            else -> "Sara"
+        }
+        showMiniReply(if (isVisionPaused) "Screen Share paused for privacy." else "Screen Share resumed.")
+    }
+
+    private fun syncWakeWordState() {
+        scope.launch {
+            val prefs = repository.preferences.first()
+            if (prefs.wakeWordEnabled && PermissionHelper.hasMicPermission(this@SaraForegroundService)) {
+                wakeWordController.start(prefs.language)
+            } else {
+                wakeWordController.stop()
+            }
+        }
+    }
+
     private fun triggerVoiceQueryFromOverlay() {
         if (!PermissionHelper.hasMicPermission(this)) {
             showMiniReply("Grant Microphone permission in Sara first.")
             return
         }
+        wakeWordController.pause()
         scope.launch {
             val prefs = repository.preferences.first()
+            voiceEngine.pulseHaptic(prefs.hapticFeedback)
             statusLabel?.text = if (prefs.language == AppLanguage.BENGALI) "শুনছি..." else "Listening..."
             voiceEngine.startListening(
                 language = prefs.language,
@@ -567,6 +615,7 @@ class SaraForegroundService : Service() {
                 onError = { err ->
                     statusLabel?.text = if (isVisionActive.value) "Sara • Vision" else "Sara"
                     showMiniReply(err)
+                    if (prefs.wakeWordEnabled) wakeWordController.resume(prefs.language)
                 }
             )
         }
@@ -579,28 +628,39 @@ class SaraForegroundService : Service() {
             if (allConfigs.values.none { it.isConfigured }) {
                 showMiniReply("Add your ${prefs.activeProvider.displayName} API key in Sara AI Vault.")
                 statusLabel?.text = "Sara"
+                if (prefs.wakeWordEnabled) wakeWordController.resume(prefs.language)
                 return@launch
             }
             statusLabel?.text = if (prefs.language == AppLanguage.BENGALI) "ভাবছি..." else "Thinking..."
 
-            val screenshotB64 = if (isVisionActive.value) captureScreenJpegBase64() else null
-            val fallbackScreenText = if (screenshotB64 == null && isVisionActive.value) {
+            val useVisionNow = isVisionActive.value && !isVisionPaused
+            val screenText = if (useVisionNow &&
+                (prefs.screenVisionMode == ScreenVisionMode.TEXT_ONLY || prefs.screenVisionMode == ScreenVisionMode.AUTO)
+            ) {
                 SaraAccessibilityService.getCurrentScreenText()
             } else null
 
-            val promptWithFallback = if (!fallbackScreenText.isNullOrBlank()) {
-                "$query\n\nVisible screen text:\n$fallbackScreenText"
+            val shouldCaptureImage = useVisionNow && when (prefs.screenVisionMode) {
+                ScreenVisionMode.FULL_IMAGE -> true
+                ScreenVisionMode.TEXT_ONLY -> false
+                ScreenVisionMode.AUTO -> screenText.isNullOrBlank() || screenText.length < 40
+            }
+
+            val screenshotB64 = if (shouldCaptureImage) captureScreenJpegBase64() else null
+            val promptWithContext = if (!screenText.isNullOrBlank()) {
+                "$query\n\nVisible screen text:\n$screenText"
             } else query
 
             val memories = repository.getMemoriesSnapshot()
             val history = repository.getRecentMessagesContext()
-            repository.appendMessage("user", query, hasScreenAttached = screenshotB64 != null)
+            repository.appendMessage("user", query, hasScreenAttached = screenshotB64 != null || !screenText.isNullOrBlank())
 
             val result = aiClient.askWithFallback(
                 preferredProvider = prefs.activeProvider,
+                priorityOrder = prefs.fallbackPriority,
                 allConfigs = allConfigs,
                 language = prefs.language,
-                userPrompt = promptWithFallback,
+                userPrompt = promptWithContext,
                 memories = memories,
                 history = history,
                 imageBase64Jpeg = screenshotB64,
@@ -609,7 +669,11 @@ class SaraForegroundService : Service() {
                 }
             )
 
-            statusLabel?.text = if (isVisionActive.value) "Sara • Vision" else "Sara"
+            statusLabel?.text = when {
+                isVisionPaused -> "Sara • Paused"
+                isVisionActive.value -> "Sara • Vision"
+                else -> "Sara"
+            }
 
             result.onSuccess { outcome ->
                 val reply = outcome.reply
@@ -637,6 +701,10 @@ class SaraForegroundService : Service() {
                 )
             }.onFailure { err ->
                 showMiniReply(err.message ?: "Request failed.")
+            }
+
+            if (prefs.wakeWordEnabled) {
+                mainHandler.postDelayed({ wakeWordController.resume(prefs.language) }, 2200L)
             }
         }
     }
@@ -689,12 +757,37 @@ class SaraForegroundService : Service() {
                     showMiniReply("Open Sara to confirm WhatsApp to $target (Ask First is enabled).")
                 }
             }
+            ActionType.SET_ALARM -> {
+                val res = actionExecutor.setAlarm(target, messageBody)
+                repository.logAction(action, res.detail, if (res.success) "executed" else "failed")
+            }
+            ActionType.SET_TIMER -> {
+                val res = actionExecutor.setTimer(target, messageBody)
+                repository.logAction(action, res.detail, if (res.success) "executed" else "failed")
+            }
+            ActionType.FLASHLIGHT -> {
+                val res = actionExecutor.setFlashlight(target)
+                repository.logAction(action, res.detail, if (res.success) "executed" else "failed")
+            }
+            ActionType.VOLUME -> {
+                val res = actionExecutor.adjustVolume(target)
+                repository.logAction(action, res.detail, if (res.success) "executed" else "failed")
+            }
+            ActionType.CALENDAR_EVENT -> {
+                val res = actionExecutor.createCalendarEvent(target, messageBody)
+                repository.logAction(action, res.detail, if (res.success) "executed" else "failed")
+            }
+            ActionType.OPEN_APP -> {
+                val res = actionExecutor.openAppByName(target)
+                repository.logAction(action, res.detail, if (res.success) "executed" else "failed")
+            }
         }
     }
 
     override fun onDestroy() {
         super.onDestroy()
         isRunning.value = false
+        wakeWordController.stop()
         stopProjection()
         voiceEngine.release()
         mainHandler.removeCallbacksAndMessages(null)
@@ -713,6 +806,7 @@ class SaraForegroundService : Service() {
         const val ACTION_START = "com.example.sara.ACTION_START"
         const val ACTION_STOP = "com.example.sara.ACTION_STOP"
         const val ACTION_SPEAK_NOW = "com.example.sara.ACTION_SPEAK_NOW"
+        const val ACTION_REFRESH_WAKE_WORD = "com.example.sara.ACTION_REFRESH_WAKE_WORD"
         const val ACTION_ENABLE_PROJECTION = "com.example.sara.ACTION_ENABLE_PROJECTION"
         const val ACTION_DISABLE_PROJECTION = "com.example.sara.ACTION_DISABLE_PROJECTION"
         const val EXTRA_RESULT_CODE = "result_code"

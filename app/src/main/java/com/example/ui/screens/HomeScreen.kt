@@ -86,6 +86,7 @@ fun HomeScreen(
     preferences: UserPreferences,
     isActiveKeyConfigured: Boolean,
     voiceState: VoiceState,
+    audioLevel: Float,
     partialTranscript: String,
     statusHint: String?,
     messages: List<ConversationMessage>,
@@ -95,6 +96,7 @@ fun HomeScreen(
     onSendPrompt: (String) -> Unit,
     onToggleFloating: () -> Unit,
     onToggleVision: () -> Unit,
+    onToggleWakeWord: () -> Unit,
     onOpenVault: () -> Unit,
     onToggleTheme: (Offset) -> Unit,
     onClearChat: () -> Unit,
@@ -270,6 +272,7 @@ fun HomeScreen(
                 ) {
                     SaraVoiceOrb(
                         voiceState = voiceState,
+                        audioLevel = audioLevel,
                         contentDescriptionText = if (voiceState == VoiceState.LISTENING) strings.tapToStop else strings.tapToSpeak,
                         onClick = onOrbTapped
                     )
@@ -338,6 +341,16 @@ fun HomeScreen(
                         modifier = Modifier.weight(1f)
                     )
                 }
+                Spacer(modifier = Modifier.height(8.dp))
+                AssistChip(
+                    onClick = onToggleWakeWord,
+                    label = {
+                        Text(
+                            if (preferences.wakeWordEnabled) strings.wakeWordChipOn else strings.wakeWordChipOff
+                        )
+                    },
+                    modifier = Modifier.testTag("home_wake_word_chip")
+                )
             }
 
             // Conversation header
@@ -403,7 +416,8 @@ fun HomeScreen(
                                     listOf(
                                         strings.samplePrompt1,
                                         strings.samplePrompt2,
-                                        strings.samplePrompt3
+                                        strings.samplePrompt3,
+                                        strings.samplePrompt4
                                     )
                                 ) { prompt ->
                                     AssistChip(

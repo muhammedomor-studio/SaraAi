@@ -15,6 +15,9 @@ interface MemoryDao {
     @Query("SELECT * FROM memories ORDER BY updatedAt DESC LIMIT 25")
     suspend fun getRecentSnapshot(): List<MemoryEntry>
 
+    @Query("SELECT * FROM memories ORDER BY updatedAt DESC")
+    suspend fun getAllSnapshot(): List<MemoryEntry>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(entry: MemoryEntry): Long
 

@@ -21,8 +21,12 @@ class SaraPreferencesRepository(private val context: Context) {
         val CONFIRM_WHATSAPP = booleanPreferencesKey("confirm_whatsapp")
         val CONFIRM_OPENS = booleanPreferencesKey("confirm_opens")
         val ACTIVE_PROVIDER = stringPreferencesKey("active_provider")
+        val FALLBACK_PRIORITY = stringPreferencesKey("fallback_priority")
         val AUTO_SPEAK = booleanPreferencesKey("auto_speak")
+        val HAPTIC_FEEDBACK = booleanPreferencesKey("haptic_feedback")
         val SPEECH_RATE = floatPreferencesKey("speech_rate")
+        val WAKE_WORD_ENABLED = booleanPreferencesKey("wake_word_enabled")
+        val SCREEN_VISION_MODE = stringPreferencesKey("screen_vision_mode")
         val FLOATING_ENABLED = booleanPreferencesKey("floating_enabled")
         val SCREEN_VISION_ENABLED = booleanPreferencesKey("screen_vision_enabled")
     }
@@ -36,8 +40,12 @@ class SaraPreferencesRepository(private val context: Context) {
             confirmWhatsApp = prefs[Keys.CONFIRM_WHATSAPP] ?: true,
             confirmOpens = prefs[Keys.CONFIRM_OPENS] ?: false,
             activeProvider = AiProvider.fromId(prefs[Keys.ACTIVE_PROVIDER]),
+            fallbackPriority = AiProvider.parsePriorityOrder(prefs[Keys.FALLBACK_PRIORITY]),
             autoSpeak = prefs[Keys.AUTO_SPEAK] ?: true,
             speechRate = prefs[Keys.SPEECH_RATE] ?: 1.0f,
+            hapticFeedback = prefs[Keys.HAPTIC_FEEDBACK] ?: true,
+            wakeWordEnabled = prefs[Keys.WAKE_WORD_ENABLED] ?: false,
+            screenVisionMode = ScreenVisionMode.fromId(prefs[Keys.SCREEN_VISION_MODE]),
             floatingEnabled = prefs[Keys.FLOATING_ENABLED] ?: false,
             screenVisionEnabled = prefs[Keys.SCREEN_VISION_ENABLED] ?: false
         )
@@ -71,12 +79,28 @@ class SaraPreferencesRepository(private val context: Context) {
         context.saraDataStore.edit { it[Keys.ACTIVE_PROVIDER] = provider.id }
     }
 
+    suspend fun setFallbackPriority(order: List<AiProvider>) {
+        context.saraDataStore.edit { it[Keys.FALLBACK_PRIORITY] = order.joinToString(",") { p -> p.id } }
+    }
+
     suspend fun setAutoSpeak(enabled: Boolean) {
         context.saraDataStore.edit { it[Keys.AUTO_SPEAK] = enabled }
     }
 
+    suspend fun setHapticFeedback(enabled: Boolean) {
+        context.saraDataStore.edit { it[Keys.HAPTIC_FEEDBACK] = enabled }
+    }
+
     suspend fun setSpeechRate(rate: Float) {
         context.saraDataStore.edit { it[Keys.SPEECH_RATE] = rate.coerceIn(0.6f, 1.6f) }
+    }
+
+    suspend fun setWakeWordEnabled(enabled: Boolean) {
+        context.saraDataStore.edit { it[Keys.WAKE_WORD_ENABLED] = enabled }
+    }
+
+    suspend fun setScreenVisionMode(mode: ScreenVisionMode) {
+        context.saraDataStore.edit { it[Keys.SCREEN_VISION_MODE] = mode.id }
     }
 
     suspend fun setFloatingEnabled(enabled: Boolean) {
