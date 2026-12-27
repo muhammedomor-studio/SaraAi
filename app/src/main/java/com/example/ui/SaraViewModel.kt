@@ -7,7 +7,6 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.SaraApp
-import com.example.actions.DeviceActionExecutor
 import com.example.actions.DeviceContextProvider
 import com.example.actions.PermissionHelper
 import com.example.ai.MultiProviderAiClient
@@ -45,6 +44,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -63,9 +63,10 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
 
     private val app = application as SaraApp
     private val repository = app.repository
-    private val aiClient = MultiProviderAiClient()
-    private val actionExecutor = DeviceActionExecutor(application)
-    private val voiceEngine = VoiceEngine(application)
+    private val aiClient = app.aiClient
+    private val actionExecutor = app.actionExecutor
+    private val actionCoordinator = app.actionCoordinator
+    private val voiceEngine = app.voiceEngine
 
     val preferences: StateFlow<UserPreferences> = repository.preferences
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UserPreferences())
@@ -103,8 +104,13 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
     private val _isPreviewingVoice = MutableStateFlow(false)
     val isPreviewingVoice: StateFlow<Boolean> = _isPreviewingVoice.asStateFlow()
 
-    private val _pendingConfirmation = MutableStateFlow<PendingActionConfirmation?>(null)
-    val pendingConfirmation: StateFlow<PendingActionConfirmation?> = _pendingConfirmation.asStateFlow()
+    private val _pendingConfirmationQueue = MutableStateFlow<List<PendingActionConfirmation>>(emptyList())
+    val pendingConfirmation: StateFlow<PendingActionConfirmation?> = _pendingConfirmationQueue
+        .map { it.firstOrNull() }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    val pendingConfirmationCount: StateFlow<Int> = _pendingConfirmationQueue
+        .map { it.size }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
 
     private val _permissions = MutableStateFlow(PermissionsSnapshot())
     val permissions: StateFlow<PermissionsSnapshot> = _permissions.asStateFlow()
@@ -649,7 +655,7 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
             _agentThought.value = strings.agentPlanningLabel
             _statusHint.value = null
 
-            val memoriesSnapshot = repository.getMemoriesSnapshot()
+            val memoriesSnapshot = repository.getRelevantMemories(query)
             val historySnapshot = repository.getRecentMessagesContext()
             val deviceContext = DeviceContextProvider.buildLiveContext(app)
 
@@ -707,7 +713,7 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
                     prefs.liveConversationMode &&
                     !liveLoopPausedByUser &&
                     !launchesExternal &&
-                    _pendingConfirmation.value == null
+                    _pendingConfirmationQueue.value.isEmpty()
 
                 if (prefs.autoSpeak) {
                     voiceEngine.speak(
@@ -768,138 +774,117 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
                 ActionType.OPEN_APP, ActionType.CALENDAR_EVENT, ActionType.NOTE_SHARE
             )
             if (isExternal) openedExternal = true
-            handleAssistantAction(
-                actionType = step.actionType,
-                target = step.target,
-                messageBody = step.messageBody,
-                memoryTitle = step.memoryTitle,
-                category = step.memoryCategory,
-                spokenIntro = spokenIntro
-            )
+            handleAssistantAction(step = step, spokenIntro = spokenIntro)
         }
         return openedExternal
     }
 
     private suspend fun handleAssistantAction(
-        actionType: ActionType,
-        target: String,
-        messageBody: String,
-        memoryTitle: String,
-        category: MemoryCategory,
+        step: AgentActionStep,
         spokenIntro: String
     ) {
         val prefs = preferences.value
         val strings = StringsProvider.forLanguage(prefs.language)
 
-        when (actionType) {
+        when (step.actionType) {
             ActionType.NONE -> Unit
             ActionType.SAVE_MEMORY -> {
-                if (target.isNotBlank()) {
-                    val title = memoryTitle.ifBlank { target.take(30) }
-                    repository.saveMemory(title, target, category)
-                    repository.logAction(actionType, title, "executed")
-                    _toastEvent.tryEmit("${strings.memorySavedConfirm} $title")
+                val res = actionCoordinator.executeStep(step, confirmed = false)
+                if (res != null && res.success) {
+                    _toastEvent.tryEmit("${strings.memorySavedConfirm} ${res.detail}")
                 }
             }
             ActionType.DELETE_MEMORY -> {
-                val removed = repository.deleteMemoryByQuery(target)
-                val label = removed ?: target
-                repository.logAction(actionType, label, if (removed != null) "executed" else "failed")
+                actionCoordinator.executeStep(step, confirmed = false)
             }
             ActionType.CALL -> {
                 val shouldConfirm = prefs.confirmationMode == ConfirmationMode.ASK_FIRST && prefs.confirmCalls
-                val (displayName, phone) = actionExecutor.resolveContactOrNumber(target)
+                val (displayName, phone) = actionExecutor.resolveContactOrNumber(step.target)
                 val label = if (!phone.isNullOrBlank() && displayName != phone) "$displayName ($phone)" else displayName
                 if (shouldConfirm) {
-                    _pendingConfirmation.value = PendingActionConfirmation(
-                        actionType = ActionType.CALL,
-                        targetDisplay = label,
-                        rawTarget = target,
-                        spokenIntro = spokenIntro
+                    enqueueConfirmation(
+                        PendingActionConfirmation(
+                            actionType = ActionType.CALL,
+                            targetDisplay = label,
+                            rawTarget = step.target,
+                            spokenIntro = spokenIntro
+                        )
                     )
                 } else {
-                    executeConfirmedAction(ActionType.CALL, target, "")
+                    executeConfirmedStep(step, confirmed = false)
                 }
             }
             ActionType.WHATSAPP, ActionType.SMS -> {
                 val shouldConfirm = prefs.confirmationMode == ConfirmationMode.ASK_FIRST && prefs.confirmWhatsApp
-                val (displayName, _) = actionExecutor.resolveContactOrNumber(target)
+                val (displayName, _) = actionExecutor.resolveContactOrNumber(step.target)
                 if (shouldConfirm) {
-                    _pendingConfirmation.value = PendingActionConfirmation(
-                        actionType = actionType,
-                        targetDisplay = displayName,
-                        rawTarget = target,
-                        messageBody = messageBody,
-                        spokenIntro = spokenIntro
+                    enqueueConfirmation(
+                        PendingActionConfirmation(
+                            actionType = step.actionType,
+                            targetDisplay = displayName,
+                            rawTarget = step.target,
+                            messageBody = step.messageBody,
+                            spokenIntro = spokenIntro
+                        )
                     )
                 } else {
-                    executeConfirmedAction(actionType, target, messageBody)
+                    executeConfirmedStep(step, confirmed = false)
                 }
             }
             ActionType.YOUTUBE, ActionType.SEARCH, ActionType.OPEN_URL, ActionType.OPEN_APP -> {
                 val shouldConfirm = prefs.confirmationMode == ConfirmationMode.ASK_FIRST && prefs.confirmOpens
                 if (shouldConfirm) {
-                    _pendingConfirmation.value = PendingActionConfirmation(
-                        actionType = actionType,
-                        targetDisplay = target,
-                        rawTarget = target,
-                        spokenIntro = spokenIntro
+                    enqueueConfirmation(
+                        PendingActionConfirmation(
+                            actionType = step.actionType,
+                            targetDisplay = step.target,
+                            rawTarget = step.target,
+                            spokenIntro = spokenIntro
+                        )
                     )
                 } else {
-                    executeConfirmedAction(actionType, target, "")
+                    executeConfirmedStep(step, confirmed = false)
                 }
             }
             ActionType.SET_ALARM, ActionType.SET_TIMER, ActionType.FLASHLIGHT,
             ActionType.VOLUME, ActionType.CALENDAR_EVENT, ActionType.NOTE_SHARE -> {
-                executeConfirmedAction(actionType, target, messageBody)
+                executeConfirmedStep(step, confirmed = false)
             }
         }
     }
 
+    private fun enqueueConfirmation(item: PendingActionConfirmation) {
+        _pendingConfirmationQueue.value = _pendingConfirmationQueue.value + item
+    }
+
     fun confirmPendingAction() {
-        val pending = _pendingConfirmation.value ?: return
-        _pendingConfirmation.value = null
+        val currentQueue = _pendingConfirmationQueue.value
+        val pending = currentQueue.firstOrNull() ?: return
+        _pendingConfirmationQueue.value = currentQueue.drop(1)
         viewModelScope.launch {
-            executeConfirmedAction(pending.actionType, pending.rawTarget, pending.messageBody, confirmed = true)
+            executeConfirmedStep(
+                AgentActionStep(
+                    actionType = pending.actionType,
+                    target = pending.rawTarget,
+                    messageBody = pending.messageBody
+                ),
+                confirmed = true
+            )
         }
     }
 
     fun dismissPendingAction() {
-        val pending = _pendingConfirmation.value ?: return
-        _pendingConfirmation.value = null
+        val currentQueue = _pendingConfirmationQueue.value
+        val pending = currentQueue.firstOrNull() ?: return
+        _pendingConfirmationQueue.value = currentQueue.drop(1)
         viewModelScope.launch {
             repository.logAction(pending.actionType, pending.targetDisplay, "cancelled")
         }
     }
 
-    private suspend fun executeConfirmedAction(
-        actionType: ActionType,
-        target: String,
-        messageBody: String,
-        confirmed: Boolean = false
-    ) {
+    private suspend fun executeConfirmedStep(step: AgentActionStep, confirmed: Boolean) {
         val strings = StringsProvider.forLanguage(preferences.value.language)
-        val result = when (actionType) {
-            ActionType.CALL -> actionExecutor.placeCall(target)
-            ActionType.WHATSAPP -> actionExecutor.sendWhatsApp(target, messageBody)
-            ActionType.SMS -> actionExecutor.sendSms(target, messageBody)
-            ActionType.YOUTUBE -> actionExecutor.playYouTube(target)
-            ActionType.SEARCH -> actionExecutor.searchBrowser(target)
-            ActionType.OPEN_URL -> actionExecutor.openUrl(target)
-            ActionType.SET_ALARM -> actionExecutor.setAlarm(target, messageBody)
-            ActionType.SET_TIMER -> actionExecutor.setTimer(target, messageBody)
-            ActionType.FLASHLIGHT -> actionExecutor.setFlashlight(target)
-            ActionType.VOLUME -> actionExecutor.adjustVolume(target)
-            ActionType.CALENDAR_EVENT -> actionExecutor.createCalendarEvent(target, messageBody)
-            ActionType.NOTE_SHARE -> actionExecutor.shareNote(target, messageBody)
-            ActionType.OPEN_APP -> actionExecutor.openAppByName(target)
-            else -> return
-        }
-        val statusLabel = if (result.success) {
-            if (confirmed) "confirmed" else "executed"
-        } else "failed"
-        repository.logAction(actionType, result.detail, statusLabel)
-
+        val result = actionCoordinator.executeStep(step, confirmed = confirmed) ?: return
         val logLine = if (result.success) {
             "${strings.actionExecutedPrefix} ${result.detail}"
         } else {
@@ -911,6 +896,10 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         super.onCleared()
-        voiceEngine.release()
+        // Shared VoiceEngine belongs to SaraApp; only stop in-app audio if capsule service isn't running
+        if (!SaraForegroundService.isRunning.value) {
+            voiceEngine.stopListening()
+            voiceEngine.stopSpeaking()
+        }
     }
 }

@@ -8,14 +8,9 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.os.SystemClock
-import android.widget.Toast
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
-import android.graphics.Color
 import android.graphics.PixelFormat
-import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.ImageReader
@@ -25,29 +20,21 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.text.TextUtils
+import android.os.SystemClock
 import android.util.Base64
-import android.util.TypedValue
-import android.view.Display
-import android.view.Gravity
-import android.view.MotionEvent
-import android.view.View
 import android.view.WindowManager
-import android.widget.ImageView
-import android.widget.LinearLayout
-import android.widget.TextView
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.SaraApp
-import com.example.actions.DeviceActionExecutor
+import com.example.actions.ActionCoordinator
 import com.example.actions.DeviceContextProvider
 import com.example.actions.PermissionHelper
 import com.example.ai.MultiProviderAiClient
 import com.example.data.ActionType
 import com.example.data.AppLanguage
 import com.example.data.ConfirmationMode
-import com.example.data.MemoryCategory
 import com.example.data.SaraRepository
 import com.example.data.ScreenVisionMode
 import com.example.voice.VoiceEngine
@@ -56,52 +43,47 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
-import kotlin.math.abs
 
 /**
- * Keeps Sara's floating top capsule alive over any app, handles on-demand MediaProjection
- * screen capture for Vision queries, and executes background voice commands directly.
+ * Keeps Sara's edge-docked floating capsule alive over any app, reuses a single MediaProjection
+ * VirtualDisplay for Android 14+ Screen Vision, and executes voice commands via shared singletons.
  */
 class SaraForegroundService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    private lateinit var windowManager: WindowManager
     private lateinit var repository: SaraRepository
-    private lateinit var actionExecutor: DeviceActionExecutor
+    private lateinit var aiClient: MultiProviderAiClient
+    private lateinit var actionCoordinator: ActionCoordinator
     private lateinit var voiceEngine: VoiceEngine
     private lateinit var wakeWordController: WakeWordController
-    private val aiClient = MultiProviderAiClient()
-
-    private var capsuleRoot: LinearLayout? = null
-    private var capsuleParams: WindowManager.LayoutParams? = null
-    private var statusLabel: TextView? = null
-    private var replyCard: LinearLayout? = null
-    private var replyText: TextView? = null
-    private var expandedRow: LinearLayout? = null
-    private var isExpanded = false
-    private var isVisionPaused = false
+    private lateinit var capsule: FloatingCapsuleController
 
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
+    private var captureWidth = 0
+    private var captureHeight = 0
+
+    private var isVisionPaused = false
     private var stoppedByUser = false
+    private var currentLanguage = AppLanguage.ENGLISH
 
     override fun onCreate() {
         super.onCreate()
-        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val app = application as SaraApp
         repository = app.repository
-        actionExecutor = DeviceActionExecutor(this)
-        voiceEngine = VoiceEngine(this)
+        aiClient = app.aiClient
+        actionCoordinator = app.actionCoordinator
+        voiceEngine = app.voiceEngine
+
         wakeWordController = WakeWordController(this) { trailingCommand ->
             scope.launch {
                 val prefs = repository.preferences.first()
@@ -114,22 +96,44 @@ class SaraForegroundService : Service() {
             }
         }
 
+        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        capsule = FloatingCapsuleController(
+            context = this,
+            windowManager = wm,
+            onMicClick = { triggerVoiceQueryFromOverlay() },
+            onVisionClick = { toggleScreenVisionFromOverlay() },
+            onPauseVisionClick = { toggleVisionPause() },
+            onOpenAppClick = {
+                val openIntent = Intent(this, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                }
+                startActivity(openIntent)
+            },
+            onCloseClick = { stopByUser() }
+        )
+
         createNotificationChannel()
-        startForegroundSafe(includeProjection = false)
+        startForegroundSafe(includeProjection = false, includeMic = false)
         isRunning.value = true
 
-        if (PermissionHelper.hasOverlayPermission(this)) {
-            showFloatingCapsule()
+        scope.launch {
+            val prefs = repository.preferences.first()
+            currentLanguage = prefs.language
+            if (PermissionHelper.hasOverlayPermission(this@SaraForegroundService)) {
+                capsule.show(prefs.language, startExpanded = false)
+            }
+            refreshNotification()
+            if (prefs.wakeWordEnabled && PermissionHelper.hasMicPermission(this@SaraForegroundService)) {
+                startForegroundSafe(includeProjection = isVisionActive.value, includeMic = true)
+                wakeWordController.start(prefs.language)
+            }
         }
-        syncWakeWordState()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                stoppedByUser = true
-                scope.launch { repository.preferencesRepo.setFloatingEnabled(false) }
-                stopSelf()
+                stopByUser()
                 return START_NOT_STICKY
             }
             ACTION_ENABLE_PROJECTION -> {
@@ -148,47 +152,48 @@ class SaraForegroundService : Service() {
                 stopProjection()
             }
             ACTION_SPEAK_NOW -> {
-                if (capsuleRoot == null && PermissionHelper.hasOverlayPermission(this)) {
-                    showFloatingCapsule()
+                if (PermissionHelper.hasOverlayPermission(this)) {
+                    capsule.show(currentLanguage, startExpanded = true)
                 }
                 triggerVoiceQueryFromOverlay()
             }
             ACTION_SHOW_CAPSULE -> {
                 if (PermissionHelper.hasOverlayPermission(this)) {
-                    if (capsuleRoot == null) {
-                        showFloatingCapsule()
+                    if (!capsule.isShowing()) {
+                        capsule.show(currentLanguage, startExpanded = true)
                     } else {
-                        capsuleParams?.let { p ->
-                            p.x = 0
-                            p.y = dp(10)
-                            runCatching { windowManager.updateViewLayout(capsuleRoot, p) }
-                        }
-                        capsuleRoot?.visibility = View.VISIBLE
+                        capsule.recenter()
                     }
                 } else {
-                    Toast.makeText(this, "Allow 'Display over other apps' in Settings first.", Toast.LENGTH_LONG).show()
+                    Toast.makeText(
+                        this,
+                        if (currentLanguage == AppLanguage.BENGALI) {
+                            "আগে সেটিংস থেকে 'Display over other apps' অনুমতি দিন।"
+                        } else {
+                            "Allow 'Display over other apps' in Settings first."
+                        },
+                        Toast.LENGTH_LONG
+                    ).show()
                     PermissionHelper.openOverlaySettings(this)
                 }
             }
-            ACTION_TOGGLE_VISION -> {
-                toggleScreenVisionFromOverlay()
-            }
-            ACTION_REFRESH_WAKE_WORD -> {
-                syncWakeWordState()
-            }
+            ACTION_TOGGLE_VISION -> toggleScreenVisionFromOverlay()
+            ACTION_REFRESH_WAKE_WORD -> syncWakeWordAndLanguage()
             else -> {
                 stoppedByUser = false
                 if (PermissionHelper.hasOverlayPermission(this)) {
-                    if (capsuleRoot == null) {
-                        showFloatingCapsule()
-                    } else {
-                        capsuleRoot?.visibility = View.VISIBLE
-                    }
+                    capsule.show(currentLanguage, startExpanded = false)
                 }
-                syncWakeWordState()
+                syncWakeWordAndLanguage()
             }
         }
         return START_STICKY
+    }
+
+    private fun stopByUser() {
+        stoppedByUser = true
+        scope.launch { repository.preferencesRepo.setFloatingEnabled(false) }
+        stopSelf()
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
@@ -200,8 +205,9 @@ class SaraForegroundService : Service() {
 
     private fun scheduleRestartAlarm() {
         runCatching {
-            val restartIntent = Intent(this, SaraBootReceiver::class.java).apply {
-                action = SaraBootReceiver.ACTION_RESTART_SERVICE
+            val restartIntent = Intent(this, SaraRestartReceiver::class.java).apply {
+                setPackage(packageName)
+                action = SaraBootReceiverActions.ACTION_RESTART_SERVICE
             }
             val pi = PendingIntent.getBroadcast(
                 this,
@@ -230,7 +236,6 @@ class SaraForegroundService : Service() {
             }
             val ok = runCatching { startForeground(NOTIFICATION_ID, notification, types) }.isSuccess
             if (!ok) {
-                // Always fall back cleanly to SPECIAL_USE so background/tile launches never crash
                 runCatching {
                     startForeground(
                         NOTIFICATION_ID,
@@ -276,6 +281,7 @@ class SaraForegroundService : Service() {
     }
 
     private fun buildNotification(visionOn: Boolean): Notification {
+        val bn = currentLanguage == AppLanguage.BENGALI
         val openIntent = PendingIntent.getActivity(
             this,
             1,
@@ -300,17 +306,22 @@ class SaraForegroundService : Service() {
             Intent(this, SaraForegroundService::class.java).apply { action = ACTION_STOP },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+        val title = if (bn) "Sara প্রস্তুত আছে" else getString(R.string.notification_title_active)
+        val text = when {
+            visionOn && bn -> "স্ক্রিন ভিশন চালু আছে।"
+            visionOn -> getString(R.string.notification_text_vision)
+            bn -> "পাশের আইকনে ট্যাপ করে কথা বলুন।"
+            else -> getString(R.string.notification_text_idle)
+        }
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher_round)
-            .setContentTitle(getString(R.string.notification_title_active))
-            .setContentText(
-                getString(if (visionOn) R.string.notification_text_vision else R.string.notification_text_idle)
-            )
+            .setContentTitle(title)
+            .setContentText(text)
             .setContentIntent(openIntent)
             .setOngoing(true)
-            .addAction(0, "Speak", speakIntent)
-            .addAction(0, "Capsule", showBarIntent)
-            .addAction(0, "Stop", stopIntent)
+            .addAction(0, if (bn) "বলুন" else "Speak", speakIntent)
+            .addAction(0, if (bn) "ক্যাপসুল" else "Capsule", showBarIntent)
+            .addAction(0, if (bn) "বন্ধ" else "Stop", stopIntent)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
     }
@@ -320,267 +331,11 @@ class SaraForegroundService : Service() {
         nm.notify(NOTIFICATION_ID, buildNotification(isVisionActive.value))
     }
 
-    private fun dp(value: Int): Int = TypedValue.applyDimension(
-        TypedValue.COMPLEX_UNIT_DIP,
-        value.toFloat(),
-        resources.displayMetrics
-    ).toInt()
-
-    private fun showFloatingCapsule() {
-        if (capsuleRoot != null) return
-
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-        }
-
-        // Top sleek dynamic capsule
-        val pill = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(8), dp(6), dp(10), dp(6))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(28).toFloat()
-                setColor(Color.parseColor("#E6111827"))
-                setStroke(dp(1), Color.parseColor("#403B5BDB"))
-            }
-            elevation = dp(10).toFloat()
-        }
-
-        val logoView = ImageView(this).apply {
-            setImageResource(R.drawable.sara_logo)
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.BLACK)
-            }
-            clipToOutline = true
-        }
-        pill.addView(logoView, LinearLayout.LayoutParams(dp(30), dp(30)))
-
-        val label = TextView(this).apply {
-            text = "Sara"
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setPadding(dp(8), 0, dp(8), 0)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        statusLabel = label
-        pill.addView(label)
-
-        // Quick Mic button on collapsed pill
-        val micBtn = buildCircleIconButton(
-            text = "Mic",
-            bgHex = "#3B5BDB"
-        ) {
-            triggerVoiceQueryFromOverlay()
-        }
-        pill.addView(micBtn, LinearLayout.LayoutParams(dp(44), dp(30)).apply { marginEnd = dp(4) })
-
-        // Quick Vision toggle on collapsed pill
-        val eyeBtn = buildCircleIconButton(
-            text = "Eye",
-            bgHex = "#1E293B"
-        ) {
-            toggleScreenVisionFromOverlay()
-        }
-        pill.addView(eyeBtn, LinearLayout.LayoutParams(dp(44), dp(30)))
-
-        // Expanded actions bar
-        val actionsRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            visibility = View.GONE
-            setPadding(dp(8), dp(6), dp(8), dp(6))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(20).toFloat()
-                setColor(Color.parseColor("#EB161D2B"))
-                setStroke(dp(1), Color.parseColor("#33FFFFFF"))
-            }
-        }
-        actionsRow.addView(buildActionChip("Speak") { triggerVoiceQueryFromOverlay() })
-        actionsRow.addView(buildActionChip("Vision") { toggleScreenVisionFromOverlay() })
-        actionsRow.addView(buildActionChip("Pause") { toggleVisionPause() })
-        actionsRow.addView(buildActionChip("Open") {
-            val openIntent = Intent(this, MainActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            }
-            startActivity(openIntent)
-        })
-        actionsRow.addView(buildActionChip("Close") { stopSelf() })
-        expandedRow = actionsRow
-
-        // Mini floating response card
-        val rCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(18).toFloat()
-                setColor(Color.parseColor("#F5FFFFFF"))
-                setStroke(dp(1), Color.parseColor("#E5E9F2"))
-            }
-            elevation = dp(8).toFloat()
-        }
-        val rText = TextView(this).apply {
-            setTextColor(Color.parseColor("#111827"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            maxLines = 5
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        replyText = rText
-        rCard.addView(rText)
-        rCard.setOnClickListener { rCard.visibility = View.GONE }
-        replyCard = rCard
-
-        container.addView(pill)
-        container.addView(
-            actionsRow,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(6) }
-        )
-        container.addView(
-            rCard,
-            LinearLayout.LayoutParams(dp(270), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(6)
-            }
-        )
-
-        val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-        } else {
-            @Suppress("DEPRECATION")
-            WindowManager.LayoutParams.TYPE_PHONE
-        }
-
-        val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            overlayType,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = dp(10)
-        }
-
-        // Draggable pill + tap-to-expand gesture
-        var initialX = 0
-        var initialY = 0
-        var touchStartX = 0f
-        var touchStartY = 0f
-        pill.setOnTouchListener { _, event ->
-            when (event.action) {
-                MotionEvent.ACTION_DOWN -> {
-                    initialX = params.x
-                    initialY = params.y
-                    touchStartX = event.rawX
-                    touchStartY = event.rawY
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = (event.rawX - touchStartX).toInt()
-                    val dy = (event.rawY - touchStartY).toInt()
-                    params.x = initialX + dx
-                    params.y = (initialY + dy).coerceAtLeast(dp(4))
-                    runCatching { windowManager.updateViewLayout(container, params) }
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    val moved = abs(event.rawX - touchStartX) > dp(8) ||
-                        abs(event.rawY - touchStartY) > dp(8)
-                    if (!moved) {
-                        isExpanded = !isExpanded
-                        expandedRow?.visibility = if (isExpanded) View.VISIBLE else View.GONE
-                    }
-                    true
-                }
-                else -> false
-            }
-        }
-
-        capsuleRoot = container
-        capsuleParams = params
-        runCatching {
-            windowManager.addView(container, params)
-        }.onFailure { err ->
-            capsuleRoot = null
-            Toast.makeText(
-                this,
-                "Floating capsule error: ${err.message ?: "Enable Display Over Apps"}",
-                Toast.LENGTH_LONG
-            ).show()
-        }
-    }
-
-    private fun buildCircleIconButton(
-        text: String,
-        bgHex: String,
-        onClick: () -> Unit
-    ): TextView {
-        return TextView(this).apply {
-            this.text = text
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(16).toFloat()
-                setColor(Color.parseColor(bgHex))
-            }
-            setOnClickListener { onClick() }
-        }
-    }
-
-    private fun buildActionChip(label: String, onClick: () -> Unit): TextView {
-        return TextView(this).apply {
-            text = label
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(14).toFloat()
-                setColor(Color.parseColor("#26FFFFFF"))
-            }
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                marginStart = dp(3)
-                marginEnd = dp(3)
-            }
-            setOnClickListener { onClick() }
-        }
-    }
-
-    private fun showMiniReply(message: String, autoHideMs: Long = 9000L) {
-        mainHandler.post {
-            replyText?.text = message
-            replyCard?.visibility = View.VISIBLE
-            mainHandler.removeCallbacks(hideReplyRunnable)
-            mainHandler.postDelayed(hideReplyRunnable, autoHideMs)
-        }
-    }
-
-    private val hideReplyRunnable = Runnable {
-        replyCard?.visibility = View.GONE
-    }
-
     private fun toggleScreenVisionFromOverlay() {
+        val bn = currentLanguage == AppLanguage.BENGALI
         if (isVisionActive.value) {
             stopProjection()
-            showMiniReply("Screen Share turned off.")
+            capsule.showMiniReply(if (bn) "স্ক্রিন শেয়ার বন্ধ হয়েছে।" else "Screen Share turned off.")
         } else {
             val consentIntent = Intent(this, ScreenCaptureConsentActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -590,7 +345,7 @@ class SaraForegroundService : Service() {
     }
 
     private fun startProjection(resultCode: Int, data: Intent) {
-        startForegroundSafe(includeProjection = true)
+        startForegroundSafe(includeProjection = true, includeMic = PermissionHelper.hasMicPermission(this))
         val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val projection = manager.getMediaProjection(resultCode, data) ?: return
         projection.registerCallback(object : MediaProjection.Callback() {
@@ -599,15 +354,44 @@ class SaraForegroundService : Service() {
                 stopProjection()
             }
         }, mainHandler)
+
+        // Create a single VirtualDisplay + ImageReader per projection session (Android 14+ requirement)
+        val metrics = resources.displayMetrics
+        captureWidth = metrics.widthPixels.coerceAtMost(720)
+        val scale = captureWidth.toFloat() / metrics.widthPixels.coerceAtLeast(1)
+        captureHeight = (metrics.heightPixels * scale).toInt().coerceAtLeast(1)
+
+        val reader = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, 2)
+        runCatching { virtualDisplay?.release() }
+        runCatching { imageReader?.close() }
+        imageReader = reader
         mediaProjection = projection
+        virtualDisplay = projection.createVirtualDisplay(
+            "SaraVision",
+            captureWidth,
+            captureHeight,
+            metrics.densityDpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            reader.surface,
+            null,
+            mainHandler
+        )
+
         isVisionActive.value = true
-        statusLabel?.text = "Sara • Vision"
+        isVisionPaused = false
+        capsule.setStatus("Sara • Vision", busy = false, visionActive = true)
         refreshNotification()
 
         scope.launch {
             repository.preferencesRepo.setScreenVisionEnabled(true)
         }
-        showMiniReply("Screen Share active. Tap Mic to ask about what is on your screen.")
+        capsule.showMiniReply(
+            if (currentLanguage == AppLanguage.BENGALI) {
+                "স্ক্রিন শেয়ার চালু হয়েছে। স্ক্রিন সম্পর্কে জানতে বলুন বাটনে ট্যাপ করুন।"
+            } else {
+                "Screen Share active. Tap Mic to ask about what is on your screen."
+            }
+        )
     }
 
     private fun stopProjection() {
@@ -618,7 +402,8 @@ class SaraForegroundService : Service() {
         imageReader = null
         mediaProjection = null
         isVisionActive.value = false
-        statusLabel?.text = "Sara"
+        isVisionPaused = false
+        capsule.setStatus("Sara", busy = false, visionActive = false)
         refreshNotification()
         scope.launch {
             repository.preferencesRepo.setScreenVisionEnabled(false)
@@ -626,76 +411,74 @@ class SaraForegroundService : Service() {
     }
 
     private suspend fun captureScreenJpegBase64(): String? = withContext(Dispatchers.IO) {
-        val projection = mediaProjection ?: return@withContext null
-        val displayManager = getSystemService(DisplayManager::class.java)
-        val display = displayManager?.getDisplay(Display.DEFAULT_DISPLAY) ?: return@withContext null
-        val metrics = resources.displayMetrics
-        val targetWidth = metrics.widthPixels.coerceAtMost(720)
-        val scale = targetWidth.toFloat() / metrics.widthPixels.coerceAtLeast(1)
-        val targetHeight = (metrics.heightPixels * scale).toInt().coerceAtLeast(1)
-        val dpi = metrics.densityDpi
+        val reader = imageReader ?: return@withContext null
+        if (mediaProjection == null || virtualDisplay == null || captureWidth <= 0 || captureHeight <= 0) {
+            return@withContext null
+        }
 
-        val reader = ImageReader.newInstance(targetWidth, targetHeight, PixelFormat.RGBA_8888, 2)
-        imageReader?.close()
-        imageReader = reader
-        virtualDisplay?.release()
-        virtualDisplay = projection.createVirtualDisplay(
-            "SaraVision",
-            targetWidth,
-            targetHeight,
-            dpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            reader.surface,
-            null,
-            mainHandler
-        )
+        var image = reader.acquireLatestImage()
+        if (image == null) {
+            delay(180L)
+            image = reader.acquireLatestImage()
+        }
+        val acquired = image ?: return@withContext null
 
-        // Wait briefly for the compositor to deliver a frame
-        Thread.sleep(220)
-        val image = reader.acquireLatestImage() ?: return@withContext null
         try {
-            val plane = image.planes[0]
+            val plane = acquired.planes[0]
             val buffer = plane.buffer
             val pixelStride = plane.pixelStride
             val rowStride = plane.rowStride
-            val rowPadding = rowStride - pixelStride * targetWidth
+            val rowPadding = rowStride - pixelStride * captureWidth
             val rawBitmap = Bitmap.createBitmap(
-                targetWidth + rowPadding / pixelStride,
-                targetHeight,
+                captureWidth + rowPadding / pixelStride,
+                captureHeight,
                 Bitmap.Config.ARGB_8888
             )
             rawBitmap.copyPixelsFromBuffer(buffer)
-            val cropped = Bitmap.createBitmap(rawBitmap, 0, 0, targetWidth, targetHeight)
+            val cropped = Bitmap.createBitmap(rawBitmap, 0, 0, captureWidth, captureHeight)
             val stream = ByteArrayOutputStream()
             cropped.compress(Bitmap.CompressFormat.JPEG, 70, stream)
             rawBitmap.recycle()
             cropped.recycle()
             Base64.encodeToString(stream.toByteArray(), Base64.NO_WRAP)
         } finally {
-            image.close()
-            runCatching { virtualDisplay?.release() }
-            virtualDisplay = null
+            acquired.close()
         }
     }
 
     private fun toggleVisionPause() {
+        val bn = currentLanguage == AppLanguage.BENGALI
         if (!isVisionActive.value) {
-            showMiniReply("Screen Share is currently off.")
+            capsule.showMiniReply(if (bn) "স্ক্রিন শেয়ার এখন বন্ধ আছে।" else "Screen Share is currently off.")
             return
         }
         isVisionPaused = !isVisionPaused
-        statusLabel?.text = when {
-            isVisionPaused -> "Sara • Paused"
-            isVisionActive.value -> "Sara • Vision"
-            else -> "Sara"
-        }
-        showMiniReply(if (isVisionPaused) "Screen Share paused for privacy." else "Screen Share resumed.")
+        capsule.setStatus(
+            label = when {
+                isVisionPaused -> if (bn) "Sara • বিরতি" else "Sara • Paused"
+                else -> "Sara • Vision"
+            },
+            busy = false,
+            visionActive = !isVisionPaused
+        )
+        capsule.showMiniReply(
+            when {
+                isVisionPaused && bn -> "প্রাইভেসির জন্য স্ক্রিন শেয়ার পজ করা হয়েছে।"
+                isVisionPaused -> "Screen Share paused for privacy."
+                bn -> "স্ক্রিন শেয়ার আবার চালু হয়েছে।"
+                else -> "Screen Share resumed."
+            }
+        )
     }
 
-    private fun syncWakeWordState() {
+    private fun syncWakeWordAndLanguage() {
         scope.launch {
             val prefs = repository.preferences.first()
+            currentLanguage = prefs.language
+            capsule.applyLanguage(prefs.language)
+            refreshNotification()
             if (prefs.wakeWordEnabled && PermissionHelper.hasMicPermission(this@SaraForegroundService)) {
+                startForegroundSafe(includeProjection = isVisionActive.value, includeMic = true)
                 wakeWordController.start(prefs.language)
             } else {
                 wakeWordController.stop()
@@ -705,22 +488,39 @@ class SaraForegroundService : Service() {
 
     private fun triggerVoiceQueryFromOverlay() {
         if (!PermissionHelper.hasMicPermission(this)) {
-            showMiniReply("Grant Microphone permission in Sara first.")
+            capsule.showMiniReply(
+                if (currentLanguage == AppLanguage.BENGALI) {
+                    "আগে Sara অ্যাপ থেকে মাইক্রোফোন পারমিশন দিন।"
+                } else {
+                    "Grant Microphone permission in Sara first."
+                }
+            )
             return
         }
+        startForegroundSafe(includeProjection = isVisionActive.value, includeMic = true)
         wakeWordController.pause()
         scope.launch {
             val prefs = repository.preferences.first()
+            currentLanguage = prefs.language
             voiceEngine.pulseHaptic(prefs.hapticFeedback)
-            statusLabel?.text = if (prefs.language == AppLanguage.BENGALI) "শুনছি..." else "Listening..."
+            capsule.setStatus(
+                if (prefs.language == AppLanguage.BENGALI) "শুনছি..." else "Listening...",
+                busy = true,
+                visionActive = isVisionActive.value
+            )
             voiceEngine.startListening(
                 language = prefs.language,
+                fastTurnTaking = true,
                 onResult = { spokenText ->
                     processBackgroundQuery(spokenText)
                 },
                 onError = { err ->
-                    statusLabel?.text = if (isVisionActive.value) "Sara • Vision" else "Sara"
-                    showMiniReply(err)
+                    capsule.setStatus(
+                        if (isVisionActive.value) "Sara • Vision" else "Sara",
+                        busy = false,
+                        visionActive = isVisionActive.value
+                    )
+                    capsule.showMiniReply(err)
                     if (prefs.wakeWordEnabled) wakeWordController.resume(prefs.language)
                 }
             )
@@ -730,14 +530,25 @@ class SaraForegroundService : Service() {
     private fun processBackgroundQuery(query: String) {
         scope.launch {
             val prefs = repository.preferences.first()
+            val bn = prefs.language == AppLanguage.BENGALI
             val allConfigs = repository.providerConfigs.value
             if (allConfigs.values.none { it.isConfigured }) {
-                showMiniReply("Add your ${prefs.activeProvider.displayName} API key in Sara AI Vault.")
-                statusLabel?.text = "Sara"
+                capsule.showMiniReply(
+                    if (bn) {
+                        "Sara AI ভল্টে আপনার ${prefs.activeProvider.displayName} API কি যুক্ত করুন।"
+                    } else {
+                        "Add your ${prefs.activeProvider.displayName} API key in Sara AI Vault."
+                    }
+                )
+                capsule.setStatus("Sara", busy = false, visionActive = isVisionActive.value)
                 if (prefs.wakeWordEnabled) wakeWordController.resume(prefs.language)
                 return@launch
             }
-            statusLabel?.text = if (prefs.language == AppLanguage.BENGALI) "ভাবছি..." else "Thinking..."
+            capsule.setStatus(
+                if (bn) "ভাবছি..." else "Thinking...",
+                busy = true,
+                visionActive = isVisionActive.value
+            )
 
             val useVisionNow = isVisionActive.value && !isVisionPaused
             val screenText = if (useVisionNow &&
@@ -757,7 +568,7 @@ class SaraForegroundService : Service() {
                 "$query\n\nVisible screen text:\n$screenText"
             } else query
 
-            val memories = repository.getMemoriesSnapshot()
+            val memories = repository.getRelevantMemories(query)
             val history = repository.getRecentMessagesContext()
             val deviceContext = DeviceContextProvider.buildLiveContext(this@SaraForegroundService)
             repository.appendMessage("user", query, hasScreenAttached = screenshotB64 != null || !screenText.isNullOrBlank())
@@ -776,15 +587,23 @@ class SaraForegroundService : Service() {
                     repository.keyVault.updateDiscoveredModels(provider, models, best)
                 },
                 onTryingFallback = { fallbackProvider, _ ->
-                    statusLabel?.text = "Trying ${fallbackProvider.displayName}..."
+                    capsule.setStatus(
+                        if (bn) "চেষ্টা করছি: ${fallbackProvider.displayName}..." else "Trying ${fallbackProvider.displayName}...",
+                        busy = true,
+                        visionActive = isVisionActive.value
+                    )
                 }
             )
 
-            statusLabel?.text = when {
-                isVisionPaused -> "Sara • Paused"
-                isVisionActive.value -> "Sara • Vision"
-                else -> "Sara"
-            }
+            capsule.setStatus(
+                label = when {
+                    isVisionPaused -> if (bn) "Sara • বিরতি" else "Sara • Paused"
+                    isVisionActive.value -> "Sara • Vision"
+                    else -> "Sara"
+                },
+                busy = false,
+                visionActive = isVisionActive.value && !isVisionPaused
+            )
 
             result.onSuccess { outcome ->
                 val reply = outcome.reply
@@ -799,7 +618,7 @@ class SaraForegroundService : Service() {
                     text = reply.spokenReply,
                     providerName = badgeParts.joinToString(" • ")
                 )
-                showMiniReply(reply.spokenReply)
+                capsule.showMiniReply(reply.spokenReply)
                 if (prefs.autoSpeak) {
                     voiceEngine.speak(
                         text = reply.spokenReply,
@@ -813,112 +632,27 @@ class SaraForegroundService : Service() {
                 }
                 val allowDirect = prefs.confirmationMode == ConfirmationMode.DIRECT
                 for (step in steps) {
-                    executeOverlayAction(
-                        step.actionType,
-                        step.target,
-                        step.messageBody,
-                        step.memoryTitle,
-                        step.memoryCategory,
-                        allowDirect
-                    )
+                    val needsConfirm = step.actionType in listOf(
+                        ActionType.CALL, ActionType.WHATSAPP, ActionType.SMS
+                    ) && !allowDirect
+                    if (needsConfirm) {
+                        capsule.showMiniReply(
+                            if (bn) {
+                                "${step.target} কনফার্ম করতে Sara অ্যাপ খুলুন (Ask First চালু আছে)।"
+                            } else {
+                                "Open Sara to confirm ${step.actionType.id} to ${step.target} (Ask First is enabled)."
+                            }
+                        )
+                    } else {
+                        actionCoordinator.executeStep(step, confirmed = false)
+                    }
                 }
             }.onFailure { err ->
-                showMiniReply(err.message ?: "Request failed.")
+                capsule.showMiniReply(err.message ?: if (bn) "রিকোয়েস্ট সম্পন্ন হয়নি।" else "Request failed.")
             }
 
             if (prefs.wakeWordEnabled) {
                 mainHandler.postDelayed({ wakeWordController.resume(prefs.language) }, 2200L)
-            }
-        }
-    }
-
-    private suspend fun executeOverlayAction(
-        action: ActionType,
-        target: String,
-        messageBody: String,
-        memoryTitle: String,
-        category: MemoryCategory,
-        allowDirect: Boolean
-    ) {
-        when (action) {
-            ActionType.NONE -> Unit
-            ActionType.SAVE_MEMORY -> {
-                if (target.isNotBlank()) {
-                    repository.saveMemory(
-                        title = memoryTitle.ifBlank { target.take(28) },
-                        content = target,
-                        category = category
-                    )
-                    repository.logAction(action, target.take(60), "executed")
-                }
-            }
-            ActionType.YOUTUBE -> {
-                val res = actionExecutor.playYouTube(target)
-                repository.logAction(action, res.detail, if (res.success) "executed" else "failed")
-            }
-            ActionType.SEARCH -> {
-                val res = actionExecutor.searchBrowser(target)
-                repository.logAction(action, res.detail, if (res.success) "executed" else "failed")
-            }
-            ActionType.OPEN_URL -> {
-                val res = actionExecutor.openUrl(target)
-                repository.logAction(action, res.detail, if (res.success) "executed" else "failed")
-            }
-            ActionType.CALL -> {
-                if (allowDirect) {
-                    val res = actionExecutor.placeCall(target)
-                    repository.logAction(action, res.detail, if (res.success) "executed" else "failed")
-                } else {
-                    showMiniReply("Open Sara to confirm calling $target (Ask First is enabled).")
-                }
-            }
-            ActionType.WHATSAPP -> {
-                if (allowDirect) {
-                    val res = actionExecutor.sendWhatsApp(target, messageBody)
-                    repository.logAction(action, res.detail, if (res.success) "executed" else "failed")
-                } else {
-                    showMiniReply("Open Sara to confirm WhatsApp to $target (Ask First is enabled).")
-                }
-            }
-            ActionType.SET_ALARM -> {
-                val res = actionExecutor.setAlarm(target, messageBody)
-                repository.logAction(action, res.detail, if (res.success) "executed" else "failed")
-            }
-            ActionType.SET_TIMER -> {
-                val res = actionExecutor.setTimer(target, messageBody)
-                repository.logAction(action, res.detail, if (res.success) "executed" else "failed")
-            }
-            ActionType.FLASHLIGHT -> {
-                val res = actionExecutor.setFlashlight(target)
-                repository.logAction(action, res.detail, if (res.success) "executed" else "failed")
-            }
-            ActionType.VOLUME -> {
-                val res = actionExecutor.adjustVolume(target)
-                repository.logAction(action, res.detail, if (res.success) "executed" else "failed")
-            }
-            ActionType.CALENDAR_EVENT -> {
-                val res = actionExecutor.createCalendarEvent(target, messageBody)
-                repository.logAction(action, res.detail, if (res.success) "executed" else "failed")
-            }
-            ActionType.OPEN_APP -> {
-                val res = actionExecutor.openAppByName(target)
-                repository.logAction(action, res.detail, if (res.success) "executed" else "failed")
-            }
-            ActionType.SMS -> {
-                if (allowDirect) {
-                    val res = actionExecutor.sendSms(target, messageBody)
-                    repository.logAction(action, res.detail, if (res.success) "executed" else "failed")
-                } else {
-                    showMiniReply("Open Sara to confirm SMS to $target (Ask First is enabled).")
-                }
-            }
-            ActionType.NOTE_SHARE -> {
-                val res = actionExecutor.shareNote(target, messageBody)
-                repository.logAction(action, res.detail, if (res.success) "executed" else "failed")
-            }
-            ActionType.DELETE_MEMORY -> {
-                val removed = repository.deleteMemoryByQuery(target)
-                repository.logAction(action, removed ?: target, if (removed != null) "executed" else "failed")
             }
         }
     }
@@ -928,16 +662,12 @@ class SaraForegroundService : Service() {
         isRunning.value = false
         wakeWordController.stop()
         stopProjection()
-        voiceEngine.release()
+        // Shared VoiceEngine belongs to SaraApp — stop active audio instead of shutting it down
+        voiceEngine.stopListening()
+        voiceEngine.stopSpeaking()
         mainHandler.removeCallbacksAndMessages(null)
-        capsuleRoot?.let { runCatching { windowManager.removeView(it) } }
-        capsuleRoot = null
-        if (stoppedByUser) {
-            val repoRef = repository
-            kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
-                runCatching { repoRef.preferencesRepo.setFloatingEnabled(false) }
-            }
-        } else {
+        capsule.remove()
+        if (!stoppedByUser) {
             scheduleRestartAlarm()
         }
         scope.cancel()

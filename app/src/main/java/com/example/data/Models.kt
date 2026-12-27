@@ -256,7 +256,9 @@ data class AgentActionStep(
     val target: String = "",
     val messageBody: String = "",
     val memoryTitle: String = "",
-    val memoryCategory: MemoryCategory = MemoryCategory.NOTE
+    val memoryCategory: MemoryCategory = MemoryCategory.NOTE,
+    val startTimeIso: String = "",
+    val durationMinutes: Int = 60
 )
 
 data class ParsedAssistantReply(

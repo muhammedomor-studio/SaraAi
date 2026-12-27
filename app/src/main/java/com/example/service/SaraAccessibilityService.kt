@@ -29,8 +29,10 @@ class SaraAccessibilityService : AccessibilityService() {
         }
 
         val root = rootInActiveWindow ?: return
+        if (!composerMatchesPendingText(root, pending)) return
         if (tryClickSendButton(root)) {
             pendingAutoSendText = null
+            pendingAutoSendExpiresAt = 0L
         }
     }
 
@@ -44,6 +46,25 @@ class SaraAccessibilityService : AccessibilityService() {
             instance = null
             isRunning = false
         }
+    }
+
+    private fun composerMatchesPendingText(root: AccessibilityNodeInfo, expected: String): Boolean {
+        val needle = expected.trim()
+        if (needle.isBlank()) return false
+        val entryIds = listOf(
+            "com.whatsapp:id/entry",
+            "com.whatsapp.w4b:id/entry"
+        )
+        for (id in entryIds) {
+            val nodes = root.findAccessibilityNodeInfosByViewId(id)
+            val match = nodes?.any { node ->
+                val text = node.text?.toString()?.trim().orEmpty()
+                text.equals(needle, ignoreCase = true) ||
+                    (needle.length >= 4 && text.contains(needle, ignoreCase = true))
+            } == true
+            if (match) return true
+        }
+        return false
     }
 
     private fun tryClickSendButton(root: AccessibilityNodeInfo): Boolean {
@@ -97,8 +118,13 @@ class SaraAccessibilityService : AccessibilityService() {
         private var pendingAutoSendExpiresAt: Long = 0L
 
         fun armAutoSendForNextWhatsApp(message: String) {
-            pendingAutoSendText = message
+            pendingAutoSendText = message.trim()
             pendingAutoSendExpiresAt = System.currentTimeMillis() + AUTO_SEND_WINDOW_MS
+        }
+
+        fun clearAutoSend() {
+            pendingAutoSendText = null
+            pendingAutoSendExpiresAt = 0L
         }
 
         fun getCurrentScreenText(maxChars: Int = 2500): String? {

@@ -108,6 +108,7 @@ class DeviceActionExecutor(private val context: Context) {
                 context.startActivity(fallback)
                 ActionResult(true, displayName)
             }.getOrElse { err ->
+                SaraAccessibilityService.clearAutoSend()
                 ActionResult(false, err.message ?: "WhatsApp not available")
             }
         }
@@ -252,14 +253,21 @@ class DeviceActionExecutor(private val context: Context) {
         }
     }
 
-    fun createCalendarEvent(title: String, description: String): ActionResult {
-        val startMillis = System.currentTimeMillis() + 60 * 60 * 1000L
+    fun createCalendarEvent(
+        title: String,
+        description: String,
+        startTimeIso: String = "",
+        durationMinutes: Int = 60
+    ): ActionResult {
+        val startMillis = parseIsoStartMillis(startTimeIso)
+            ?: (System.currentTimeMillis() + 60 * 60 * 1000L)
+        val safeDurationMs = durationMinutes.coerceIn(5, 1440) * 60 * 1000L
         val intent = Intent(Intent.ACTION_INSERT).apply {
             data = CalendarContract.Events.CONTENT_URI
             putExtra(CalendarContract.Events.TITLE, title.trim().ifBlank { "Sara Event" })
             if (description.isNotBlank()) putExtra(CalendarContract.Events.DESCRIPTION, description.trim())
             putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, startMillis)
-            putExtra(CalendarContract.EXTRA_EVENT_END_TIME, startMillis + 60 * 60 * 1000L)
+            putExtra(CalendarContract.EXTRA_EVENT_END_TIME, startMillis + safeDurationMs)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         return runCatching {
@@ -270,26 +278,42 @@ class DeviceActionExecutor(private val context: Context) {
         }
     }
 
+    private fun parseIsoStartMillis(iso: String): Long? {
+        val cleaned = iso.trim().removeSuffix("Z").replace(" ", "T")
+        if (cleaned.length < 16) return null
+        val patterns = listOf("yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd'T'HH:mm")
+        for (pattern in patterns) {
+            val parsed = runCatching {
+                val fmt = java.text.SimpleDateFormat(pattern, java.util.Locale.US).apply {
+                    isLenient = false
+                }
+                fmt.parse(cleaned.take(if (pattern.contains("ss")) 19 else 16))?.time
+            }.getOrNull()
+            if (parsed != null) return parsed
+        }
+        return null
+    }
+
     fun openAppByName(rawName: String): ActionResult {
         val name = rawName.trim().lowercase()
         val intent = when {
-            name.contains("setting") -> Intent(Settings.ACTION_SETTINGS)
-            name.contains("wifi") || name.contains("wi-fi") -> Intent(Settings.ACTION_WIFI_SETTINGS)
-            name.contains("bluetooth") -> Intent(Settings.ACTION_BLUETOOTH_SETTINGS)
-            name.contains("clock") || name.contains("alarm") -> Intent(AlarmClock.ACTION_SHOW_ALARMS)
-            name.contains("calculator") || name.contains("calc") ->
+            name.contains("setting") || name.contains("সেটিং") -> Intent(Settings.ACTION_SETTINGS)
+            name.contains("wifi") || name.contains("wi-fi") || name.contains("ওয়াইফাই") -> Intent(Settings.ACTION_WIFI_SETTINGS)
+            name.contains("bluetooth") || name.contains("ব্লুটুথ") -> Intent(Settings.ACTION_BLUETOOTH_SETTINGS)
+            name.contains("clock") || name.contains("alarm") || name.contains("ঘড়ি") -> Intent(AlarmClock.ACTION_SHOW_ALARMS)
+            name.contains("calculator") || name.contains("calc") || name.contains("ক্যালকুলেটর") ->
                 Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_CALCULATOR)
-            name.contains("calendar") ->
+            name.contains("calendar") || name.contains("ক্যালেন্ডার") ->
                 Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_CALENDAR)
-            name.contains("email") || name.contains("gmail") ->
+            name.contains("email") || name.contains("gmail") || name.contains("মেইল") ->
                 Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_EMAIL)
-            name.contains("map") -> Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0"))
-            name.contains("camera") -> Intent(android.provider.MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)
-            name.contains("youtube") -> context.packageManager.getLaunchIntentForPackage("com.google.android.youtube")
-            name.contains("whatsapp") -> context.packageManager.getLaunchIntentForPackage("com.whatsapp")
-            name.contains("chrome") || name.contains("browser") ->
+            name.contains("map") || name.contains("ম্যাপ") -> Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0"))
+            name.contains("camera") || name.contains("ক্যামেরা") -> Intent(android.provider.MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)
+            name.contains("youtube") || name.contains("ইউটিউব") -> context.packageManager.getLaunchIntentForPackage("com.google.android.youtube")
+            name.contains("whatsapp") || name.contains("হোয়াটসঅ্যাপ") -> context.packageManager.getLaunchIntentForPackage("com.whatsapp")
+            name.contains("chrome") || name.contains("browser") || name.contains("ব্রাউজার") ->
                 Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com"))
-            else -> null
+            else -> findInstalledAppLaunchIntent(name)
         } ?: return ActionResult(false, "Could not find app \"$rawName\"")
 
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -299,6 +323,30 @@ class DeviceActionExecutor(private val context: Context) {
         }.getOrElse {
             ActionResult(false, it.message ?: "Unable to open $rawName")
         }
+    }
+
+    private fun findInstalledAppLaunchIntent(queryLower: String): Intent? {
+        if (queryLower.isBlank()) return null
+        val pm = context.packageManager
+        val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val apps = runCatching {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(mainIntent, PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(mainIntent, 0)
+            }
+        }.getOrNull().orEmpty()
+
+        val exact = apps.firstOrNull {
+            it.loadLabel(pm).toString().trim().equals(queryLower, ignoreCase = true)
+        }
+        val contains = exact ?: apps.firstOrNull {
+            val label = it.loadLabel(pm).toString().trim().lowercase()
+            label.contains(queryLower) || it.activityInfo.packageName.lowercase().contains(queryLower)
+        }
+        val pkg = contains?.activityInfo?.packageName ?: return null
+        return pm.getLaunchIntentForPackage(pkg)
     }
 
     fun sendSms(rawTarget: String, message: String): ActionResult {

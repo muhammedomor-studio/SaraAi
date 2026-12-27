@@ -26,6 +26,35 @@ class SaraRepository(
 
     suspend fun getMemoriesSnapshot(): List<MemoryEntry> = memoryDao.getRecentSnapshot()
 
+    /**
+     * Filters local memories by relevance to the current user query while always preserving
+     * core profile memories and recent items — saves tokens and speeds up voice responses.
+     */
+    suspend fun getRelevantMemories(query: String, limit: Int = 18): List<MemoryEntry> {
+        val all = memoryDao.getAllSnapshot()
+        if (all.size <= limit) return all
+
+        val tokens = query.lowercase()
+            .split(Regex("""[\s,.;:!?()\[\]{}"'/\\]+"""))
+            .map { it.trim() }
+            .filter { it.length >= 2 }
+            .toSet()
+
+        val now = System.currentTimeMillis()
+        return all.sortedByDescending { entry ->
+            var score = 0
+            if (entry.category == MemoryCategory.PROFILE.id) score += 40
+            if (entry.category == MemoryCategory.PREFERENCE.id) score += 15
+            val haystack = "${entry.title} ${entry.content}".lowercase()
+            for (token in tokens) {
+                if (haystack.contains(token)) score += 25
+            }
+            val ageDays = ((now - entry.updatedAt).coerceAtLeast(0L)) / (24L * 60L * 60L * 1000L)
+            score += (14 - ageDays.coerceAtMost(14).toInt())
+            score
+        }.take(limit)
+    }
+
     suspend fun getRecentMessagesContext(): List<ConversationMessage> =
         messageDao.getRecentContext().reversed()
 

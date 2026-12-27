@@ -36,11 +36,11 @@ data class LiveModelCatalog(
     val rankedForPro: List<String>
 )
 
-class MultiProviderAiClient {
+class MultiProviderAiClient(baseHttpClient: OkHttpClient = OkHttpClient()) {
 
-    private val client = OkHttpClient.Builder()
+    private val client = baseHttpClient.newBuilder()
         .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(14, TimeUnit.SECONDS)
+        .readTimeout(16, TimeUnit.SECONDS)
         .writeTimeout(12, TimeUnit.SECONDS)
         .build()
 
@@ -91,8 +91,12 @@ class MultiProviderAiClient {
     }
 
     private fun fetchGeminiModels(apiKey: String): List<String> {
-        val url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=$apiKey"
-        val request = Request.Builder().url(url).get().build()
+        val url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200"
+        val request = Request.Builder()
+            .url(url)
+            .header("x-goog-api-key", apiKey)
+            .get()
+            .build()
         client.newCall(request).execute().use { response ->
             val raw = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
@@ -590,7 +594,9 @@ class MultiProviderAiClient {
                   "target": "Target matching action rule",
                   "message": "Optional message/label/duration/body",
                   "memory_title": "Short title for save_memory",
-                  "memory_category": "profile | preference | note | fact"
+                  "memory_category": "profile | preference | note | fact",
+                  "start_time_iso": "Optional YYYY-MM-DDTHH:MM local time for calendar_event",
+                  "duration_minutes": 60
                 }
               ]
             }
@@ -608,9 +614,9 @@ class MultiProviderAiClient {
             - "set_timer": target = duration in seconds (e.g. "300"), message = timer label.
             - "flashlight": target = "on" or "off".
             - "volume": target = "up", "down", "mute", or "max".
-            - "calendar_event": target = event title, message = optional description.
+            - "calendar_event": target = event title, message = optional description, start_time_iso = exact local YYYY-MM-DDTHH:MM computed from current date/time, duration_minutes = integer minutes (default 60).
             - "note_share": target = note title, message = note body to share.
-            - "open_app": target = app name (e.g. "calculator", "camera", "settings", "maps", "clock", "chrome", "gmail", "whatsapp", "youtube").
+            - "open_app": target = exact app name installed on the phone (e.g. "calculator", "camera", "settings", "maps", "spotify", "telegram", "chrome", "gmail", "whatsapp", "youtube").
             - If no device action is needed, return "steps": [].
         """.trimIndent()
     }
@@ -623,7 +629,7 @@ class MultiProviderAiClient {
         userPrompt: String,
         imageBase64Jpeg: String?
     ): String {
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent"
         val contents = JSONArray()
 
         history.takeLast(8).forEach { msg ->
@@ -669,6 +675,7 @@ class MultiProviderAiClient {
 
         val request = Request.Builder()
             .url(url)
+            .header("x-goog-api-key", apiKey)
             .post(bodyJson.toString().toRequestBody(jsonMediaType))
             .build()
 
@@ -853,7 +860,9 @@ class MultiProviderAiClient {
                                     target = s.optString("target"),
                                     messageBody = s.optString("message"),
                                     memoryTitle = s.optString("memory_title"),
-                                    memoryCategory = MemoryCategory.fromId(s.optString("memory_category"))
+                                    memoryCategory = MemoryCategory.fromId(s.optString("memory_category")),
+                                    startTimeIso = s.optString("start_time_iso").trim(),
+                                    durationMinutes = s.optInt("duration_minutes", 60).coerceIn(5, 1440)
                                 )
                             )
                         }
@@ -869,7 +878,9 @@ class MultiProviderAiClient {
                             target = obj.optString("target"),
                             messageBody = obj.optString("message"),
                             memoryTitle = obj.optString("memory_title"),
-                            memoryCategory = MemoryCategory.fromId(obj.optString("memory_category"))
+                            memoryCategory = MemoryCategory.fromId(obj.optString("memory_category")),
+                            startTimeIso = obj.optString("start_time_iso").trim(),
+                            durationMinutes = obj.optInt("duration_minutes", 60).coerceIn(5, 1440)
                         )
                     )
                 }

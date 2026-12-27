@@ -35,9 +35,12 @@ import kotlin.math.sqrt
  * (24kHz PCM via AudioTrack with real-time RMS orb animation) and OpenAI TTS
  * (gpt-4o-mini-tts / tts-1 MP3 via MediaPlayer).
  */
-class ApiVoiceSynthesizer(private val context: Context) {
+class ApiVoiceSynthesizer(
+    private val context: Context,
+    baseHttpClient: OkHttpClient = OkHttpClient()
+) {
 
-    private val client = OkHttpClient.Builder()
+    private val client = baseHttpClient.newBuilder()
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
@@ -219,7 +222,8 @@ class ApiVoiceSynthesizer(private val context: Context) {
         )
         val discovered = runCatching {
             val req = Request.Builder()
-                .url("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=$apiKey")
+                .url("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200")
+                .header("x-goog-api-key", apiKey)
                 .get()
                 .build()
             client.newCall(req).execute().use { resp ->
@@ -319,9 +323,10 @@ class ApiVoiceSynthesizer(private val context: Context) {
             if (myGen != generation.get() || cancelled.get()) {
                 return Result.failure(CancellationMarker())
             }
-            val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
+            val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent"
             val request = Request.Builder()
                 .url(url)
+                .header("x-goog-api-key", apiKey)
                 .post(bodyJson.toString().toRequestBody(jsonMediaType))
                 .build()
 
@@ -429,9 +434,18 @@ class ApiVoiceSynthesizer(private val context: Context) {
                 onAudioLevel(rms)
                 offset += len
             }
-            // Allow final buffer to drain gently
+            // Wait accurately for the final buffered PCM frames to drain at the active speed
             if (myGen == generation.get() && !cancelled.get()) {
-                Thread.sleep(160L)
+                val safeSpeed = speechRate.coerceIn(0.75f, 1.45f)
+                val drainMs = ((minBuf.toDouble() / (sampleRate * 2.0)) * 1000.0 / safeSpeed)
+                    .toLong()
+                    .coerceIn(180L, 650L)
+                val stepMs = 40L
+                var waited = 0L
+                while (waited < drainMs && myGen == generation.get() && !cancelled.get()) {
+                    Thread.sleep(stepMs)
+                    waited += stepMs
+                }
             }
         }
         runCatching {

@@ -112,6 +112,7 @@ private fun SaraAppRoot(viewModel: SaraViewModel) {
     val agentThought by viewModel.agentThought.collectAsStateWithLifecycle()
     val isPreviewingVoice by viewModel.isPreviewingVoice.collectAsStateWithLifecycle()
     val pendingConfirmation by viewModel.pendingConfirmation.collectAsStateWithLifecycle()
+    val pendingConfirmationCount by viewModel.pendingConfirmationCount.collectAsStateWithLifecycle()
     val permissions by viewModel.permissions.collectAsStateWithLifecycle()
     val isFloatingRunning by viewModel.isFloatingRunning.collectAsStateWithLifecycle()
     val isVisionActive by viewModel.isVisionActive.collectAsStateWithLifecycle()
@@ -391,7 +392,10 @@ private fun SaraAppRoot(viewModel: SaraViewModel) {
                 }
                 AlertDialog(
                     onDismissRequest = viewModel::dismissPendingAction,
-                    title = { Text(strings.confirmActionTitle) },
+                    title = {
+                        val queueSuffix = if (pendingConfirmationCount > 1) " (1/$pendingConfirmationCount)" else ""
+                        Text("${strings.confirmActionTitle}$queueSuffix")
+                    },
                     text = {
                         Column {
                             Text(desc, style = MaterialTheme.typography.bodyMedium)

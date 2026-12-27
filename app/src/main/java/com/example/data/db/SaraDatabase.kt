@@ -19,13 +19,20 @@ abstract class SaraDatabase : RoomDatabase() {
         @Volatile
         private var instance: SaraDatabase? = null
 
+        private val MIGRATIONS = arrayOf<androidx.room.migration.Migration>(
+            // Add explicit Migration(oldVer, newVer) objects here whenever bumping DB version
+        )
+
         fun getInstance(context: Context): SaraDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
                     context.applicationContext,
                     SaraDatabase::class.java,
                     "sara_local.db"
-                ).build().also { instance = it }
+                )
+                    .addMigrations(*MIGRATIONS)
+                    .build()
+                    .also { instance = it }
             }
         }
     }

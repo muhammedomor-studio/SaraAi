@@ -41,6 +41,10 @@
         <intent>
             <action android:name="android.speech.RecognitionService" />
         </intent>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
     </queries>
 
     <application
@@ -86,7 +90,7 @@
                 android:value="Floating voice assistant overlay capsule for hands-free control over other apps" />
         </service>
 
-        <!-- Auto-restart floating capsule on reboot or restart alarm when enabled -->
+        <!-- Auto-restart floating capsule on reboot or package update when enabled -->
         <receiver
             android:name=".service.SaraBootReceiver"
             android:enabled="true"
@@ -94,9 +98,14 @@
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
-                <action android:name="com.example.sara.ACTION_RESTART_SERVICE" />
             </intent-filter>
         </receiver>
+
+        <!-- Internal-only restart alarm receiver (not exported to external apps) -->
+        <receiver
+            android:name=".service.SaraRestartReceiver"
+            android:enabled="true"
+            android:exported="false" />
 
         <!-- Quick Settings Tile for Sara -->
         <service

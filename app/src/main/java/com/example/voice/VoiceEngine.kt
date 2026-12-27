@@ -2,6 +2,9 @@ package com.example.voice
 
 import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -27,14 +30,21 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import okhttp3.OkHttpClient
 import java.util.Locale
 import java.util.UUID
 
-class VoiceEngine(private val context: Context) {
+class VoiceEngine(
+    private val context: Context,
+    httpClient: OkHttpClient = OkHttpClient()
+) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val apiSynthesizer = ApiVoiceSynthesizer(context.applicationContext)
+    private val apiSynthesizer = ApiVoiceSynthesizer(context.applicationContext, httpClient)
+    private val audioManager = context.getSystemService(AudioManager::class.java)
+    private var activeFocusRequest: AudioFocusRequest? = null
+    private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { }
 
     private var speechRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
@@ -76,6 +86,7 @@ class VoiceEngine(private val context: Context) {
                         mainHandler.post {
                             _isSpeaking.value = false
                             _audioLevel.value = 0f
+                            abandonAudioFocus()
                             val cb = deviceDoneCallback
                             deviceDoneCallback = null
                             cb?.invoke()
@@ -87,6 +98,7 @@ class VoiceEngine(private val context: Context) {
                         mainHandler.post {
                             _isSpeaking.value = false
                             _audioLevel.value = 0f
+                            abandonAudioFocus()
                             deviceDoneCallback = null
                         }
                     }
@@ -144,6 +156,7 @@ class VoiceEngine(private val context: Context) {
         }
 
         stopListening()
+        requestAudioFocus(duckOnly = false)
         _partialTranscript.value = ""
         _audioLevel.value = 0f
 
@@ -171,6 +184,7 @@ class VoiceEngine(private val context: Context) {
             override fun onError(error: Int) {
                 _isListening.value = false
                 _audioLevel.value = 0f
+                abandonAudioFocus()
                 val msg = when (error) {
                     SpeechRecognizer.ERROR_NO_MATCH ->
                         if (language == AppLanguage.BENGALI) "কথা স্পষ্ট বোঝা যায়নি, আবার বলুন।"
@@ -191,6 +205,7 @@ class VoiceEngine(private val context: Context) {
             override fun onResults(results: Bundle?) {
                 _isListening.value = false
                 _audioLevel.value = 0f
+                abandonAudioFocus()
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 val transcript = matches?.firstOrNull()?.trim().orEmpty()
                 _partialTranscript.value = ""
@@ -232,6 +247,7 @@ class VoiceEngine(private val context: Context) {
         speechRecognizer = null
         _isListening.value = false
         _audioLevel.value = 0f
+        abandonAudioFocus()
     }
 
     /**
@@ -266,6 +282,7 @@ class VoiceEngine(private val context: Context) {
         }
 
         activeSpeakJob = scope.launch {
+            requestAudioFocus(duckOnly = true)
             val result = apiSynthesizer.synthesizeAndPlay(
                 text = text,
                 language = language,
@@ -283,11 +300,13 @@ class VoiceEngine(private val context: Context) {
 
             result.onSuccess { label ->
                 _isSpeaking.value = false
+                abandonAudioFocus()
                 _lastVoiceLabel.value = label
                 onComplete?.invoke()
             }.onFailure { err ->
                 if (err is ApiVoiceSynthesizer.CancellationMarker) {
                     _isSpeaking.value = false
+                    abandonAudioFocus()
                     return@launch
                 }
                 _isSpeaking.value = false
@@ -308,6 +327,7 @@ class VoiceEngine(private val context: Context) {
             pendingDeviceSpeech = Triple(text, language, onComplete)
             return
         }
+        requestAudioFocus(duckOnly = true)
         deviceDoneCallback = onComplete
         val locale = if (language == AppLanguage.BENGALI) Locale.forLanguageTag("bn-BD") else Locale.US
         tts?.language = locale
@@ -326,11 +346,54 @@ class VoiceEngine(private val context: Context) {
         _isSynthesizing.value = false
         _isSpeaking.value = false
         _audioLevel.value = 0f
+        abandonAudioFocus()
+    }
+
+    private fun requestAudioFocus(duckOnly: Boolean) {
+        val am = audioManager ?: return
+        runCatching {
+            val gainType = if (duckOnly) {
+                AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+            } else {
+                AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                activeFocusRequest?.let { am.abandonAudioFocusRequest(it) }
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+                val req = AudioFocusRequest.Builder(gainType)
+                    .setAudioAttributes(attrs)
+                    .setOnAudioFocusChangeListener(focusChangeListener)
+                    .setAcceptsDelayedFocusGain(false)
+                    .build()
+                activeFocusRequest = req
+                am.requestAudioFocus(req)
+            } else {
+                @Suppress("DEPRECATION")
+                am.requestAudioFocus(focusChangeListener, AudioManager.STREAM_MUSIC, gainType)
+            }
+        }
+    }
+
+    private fun abandonAudioFocus() {
+        val am = audioManager ?: return
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                activeFocusRequest?.let { am.abandonAudioFocusRequest(it) }
+                activeFocusRequest = null
+            } else {
+                @Suppress("DEPRECATION")
+                am.abandonAudioFocus(focusChangeListener)
+            }
+        }
     }
 
     fun release() {
         stopListening()
         stopSpeaking()
+        abandonAudioFocus()
         runCatching { tts?.shutdown() }
         tts = null
         mainHandler.removeCallbacksAndMessages(null)
