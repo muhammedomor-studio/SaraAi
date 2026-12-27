@@ -172,7 +172,9 @@ data class AppStrings(
     val replayVoice: String,
     val agentPlanningLabel: String,
     val agentStepsDonePrefix: String,
-    val voiceFallbackToast: String
+    val voiceFallbackToast: String,
+    val permBattery: String,
+    val permBatteryDesc: String
 )
 
 object StringsProvider {
@@ -341,7 +343,9 @@ object StringsProvider {
         replayVoice = "Replay with API voice",
         agentPlanningLabel = "Agent executing",
         agentStepsDonePrefix = "Completed steps:",
-        voiceFallbackToast = "API voice unavailable — using device voice"
+        voiceFallbackToast = "API voice unavailable — using device voice",
+        permBattery = "Background Keep-Alive",
+        permBatteryDesc = "Exempt Sara from battery killer so capsule works after closing app"
     )
 
     private val bn = AppStrings(
@@ -509,7 +513,9 @@ object StringsProvider {
         replayVoice = "API ভয়েসে আবার শুনুন",
         agentPlanningLabel = "এজেন্ট কাজ করছে",
         agentStepsDonePrefix = "সম্পন্ন ধাপ:",
-        voiceFallbackToast = "API ভয়েস পাওয়া যায়নি — ডিভাইস ভয়েস ব্যবহৃত হচ্ছে"
+        voiceFallbackToast = "API ভয়েস পাওয়া যায়নি — ডিভাইস ভয়েস ব্যবহৃত হচ্ছে",
+        permBattery = "ব্যাকগ্রাউন্ড কিপ-অ্যালাইভ",
+        permBatteryDesc = "অ্যাপ বন্ধ থাকলেও ক্যাপসুল চালু রাখতে ব্যাটারি অপটিমাইজেশন বন্ধ করুন"
     )
 
     fun forLanguage(language: AppLanguage): AppStrings =

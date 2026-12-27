@@ -373,7 +373,8 @@ private fun SaraAppRoot(viewModel: SaraViewModel) {
                                     onRequestCall = { callLauncher.launch(Manifest.permission.CALL_PHONE) },
                                     onRequestContacts = { contactsLauncher.launch(Manifest.permission.READ_CONTACTS) },
                                     onOpenOverlaySettings = { PermissionHelper.openOverlaySettings(context) },
-                                    onOpenAccessibilitySettings = { PermissionHelper.openAccessibilitySettings(context) }
+                                    onOpenAccessibilitySettings = { PermissionHelper.openAccessibilitySettings(context) },
+                                    onOpenBatterySettings = { PermissionHelper.openBatteryOptimizationSettings(context) }
                                 )
                             }
                         }

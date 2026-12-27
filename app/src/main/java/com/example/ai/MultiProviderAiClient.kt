@@ -39,9 +39,9 @@ data class LiveModelCatalog(
 class MultiProviderAiClient {
 
     private val client = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .writeTimeout(15, TimeUnit.SECONDS)
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(14, TimeUnit.SECONDS)
+        .writeTimeout(12, TimeUnit.SECONDS)
         .build()
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
@@ -236,9 +236,11 @@ class MultiProviderAiClient {
                 }
             }
             val stabilityPenalty = when {
-                lower.contains("exp") -> -35
-                lower.contains("preview") -> -15
-                lower.contains("latest") -> 25
+                lower.contains("argon") -> -300
+                lower.contains("exp") -> -60
+                lower.contains("preview") -> -25
+                lower.contains("carbon") -> 45
+                lower.contains("latest") -> 30
                 else -> 0
             }
             versionScore * 10 + tierScore + stabilityPenalty
@@ -355,7 +357,7 @@ class MultiProviderAiClient {
                     onModelsDiscovered(provider, catalog.allChatModels, models.first())
                 }
             }
-            for (m in models.take(6)) {
+            for (m in models.take(10)) {
                 candidates.add(ModelCandidate(provider, config.apiKey, m))
             }
         }
@@ -368,15 +370,19 @@ class MultiProviderAiClient {
 
         val now = System.currentTimeMillis()
         val healthy = candidates.filter { !isInCooldown(it.provider, it.model, now) }
-        val attemptList = if (healthy.isNotEmpty()) {
-            healthy + candidates.filter { isInCooldown(it.provider, it.model, now) }
-        } else {
-            candidates
-        }
+        val baseList = if (healthy.isNotEmpty()) healthy else candidates
+        val queue = ArrayDeque(baseList)
+        val triedKeys = mutableSetOf<String>()
 
         val errors = mutableListOf<String>()
-        for ((index, candidate) in attemptList.withIndex()) {
-            val isFallback = index > 0 || candidate.provider != preferredProvider
+        var attemptIndex = 0
+        while (queue.isNotEmpty() && attemptIndex < 12) {
+            val candidate = queue.removeFirst()
+            val ck = key(candidate.provider, candidate.model)
+            if (!triedKeys.add(ck)) continue
+
+            val isFallback = attemptIndex > 0 || candidate.provider != preferredProvider
+            attemptIndex++
             if (isFallback && onTryingFallback != null) {
                 withContext(Dispatchers.Main) {
                     onTryingFallback(candidate.provider, candidate.model)
@@ -409,16 +415,27 @@ class MultiProviderAiClient {
             } else {
                 val err = attempt.exceptionOrNull()
                 val msg = err?.message ?: "Unknown error"
-                errors.add("${candidate.provider.displayName}/${candidate.model}: $msg")
-                if (shouldCooldownOnError(err, msg)) {
-                    markCooldown(candidate.provider, candidate.model)
+                errors.add("${candidate.provider.displayName}/${candidate.model}: ${msg.take(110)}")
+
+                // Auto-follow replacement model suggested by the API error message (e.g. "use models/gemini-4-carbon")
+                val suggested = extractSuggestedReplacement(msg)
+                if (!suggested.isNullOrBlank()) {
+                    val sk = key(candidate.provider, suggested)
+                    if (sk !in triedKeys) {
+                        queue.addFirst(ModelCandidate(candidate.provider, candidate.apiKey, suggested))
+                    }
+                }
+
+                when {
+                    isPermanentDeprecationError(msg) -> markCooldown(candidate.provider, candidate.model, DEPRECATED_COOLDOWN_MS)
+                    shouldCooldownOnError(err, msg) -> markCooldown(candidate.provider, candidate.model, COOLDOWN_DURATION_MS)
                 }
             }
         }
 
         Result.failure(
             IllegalStateException(
-                "All configured live models are busy or unavailable.\n${errors.take(3).joinToString("\n")}"
+                "All live AI models are temporarily busy.\n${errors.take(2).joinToString("\n")}"
             )
         )
     }
@@ -456,12 +473,26 @@ class MultiProviderAiClient {
         val fetchedAt: Long
     )
 
+    private fun extractSuggestedReplacement(message: String): String? {
+        val match = SUGGESTED_MODEL_REGEX.find(message) ?: return null
+        val candidate = match.groupValues.getOrNull(1)?.trim()?.trimEnd('.', ',', ';', ')')
+        return candidate?.takeIf { it.length >= 4 && !it.startsWith("http", ignoreCase = true) }
+    }
+
+    private fun isPermanentDeprecationError(message: String): Boolean {
+        val lower = message.lowercase()
+        return listOf(
+            "no longer available", "deprecated", "not found", "404", "discontinued", "retired"
+        ).any { lower.contains(it) }
+    }
+
     private fun shouldCooldownOnError(error: Throwable?, message: String): Boolean {
         if (error is InterruptedIOException) return true
         val lower = message.lowercase()
         val busyMarkers = listOf(
             "429", "404", "500", "502", "503", "504",
             "rate limit", "quota", "overloaded", "busy", "timeout",
+            "high demand", "spikes in demand",
             "temporarily unavailable", "capacity", "resource_exhausted",
             "try again", "no longer available", "deprecated", "not found", "unsupported"
         )
@@ -862,9 +893,11 @@ class MultiProviderAiClient {
     }
 
     companion object {
-        private const val COOLDOWN_DURATION_MS = 120_000L
+        private const val COOLDOWN_DURATION_MS = 90_000L
+        private const val DEPRECATED_COOLDOWN_MS = 24 * 60 * 60 * 1000L
         private const val CATALOG_CACHE_TTL_MS = 6 * 60 * 60 * 1000L
         private val VERSION_REGEX = Regex("""(\d+)(?:\.(\d+))?""")
+        private val SUGGESTED_MODEL_REGEX = Regex("""use\s+(?:models/)?([a-zA-Z0-9._-]+)""", RegexOption.IGNORE_CASE)
 
         private val cooldownUntilMap = ConcurrentHashMap<String, Long>()
         private val catalogCache = ConcurrentHashMap<String, CachedCatalog>()
@@ -880,8 +913,8 @@ class MultiProviderAiClient {
             return true
         }
 
-        fun markCooldown(provider: AiProvider, model: String) {
-            cooldownUntilMap[key(provider, model)] = System.currentTimeMillis() + COOLDOWN_DURATION_MS
+        fun markCooldown(provider: AiProvider, model: String, durationMs: Long = COOLDOWN_DURATION_MS) {
+            cooldownUntilMap[key(provider, model)] = System.currentTimeMillis() + durationMs
         }
 
         fun clearModelCooldown(provider: AiProvider, model: String) {

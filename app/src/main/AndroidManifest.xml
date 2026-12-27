@@ -11,10 +11,12 @@
 
     <!-- Foreground Services & Floating Overlay -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <!-- Calling & Contacts for voice actions -->
     <uses-permission android:name="android.permission.CALL_PHONE" />
@@ -77,7 +79,24 @@
             android:name=".service.SaraForegroundService"
             android:enabled="true"
             android:exported="false"
-            android:foregroundServiceType="microphone|mediaProjection" />
+            android:stopWithTask="false"
+            android:foregroundServiceType="specialUse|microphone|mediaProjection">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Floating voice assistant overlay capsule for hands-free control over other apps" />
+        </service>
+
+        <!-- Auto-restart floating capsule on reboot or restart alarm when enabled -->
+        <receiver
+            android:name=".service.SaraBootReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="com.example.sara.ACTION_RESTART_SERVICE" />
+            </intent-filter>
+        </receiver>
 
         <!-- Quick Settings Tile for Sara -->
         <service

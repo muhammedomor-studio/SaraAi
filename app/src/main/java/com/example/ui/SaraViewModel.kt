@@ -44,6 +44,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -54,7 +55,8 @@ data class PermissionsSnapshot(
     val calls: Boolean = false,
     val contacts: Boolean = false,
     val overlay: Boolean = false,
-    val accessibility: Boolean = false
+    val accessibility: Boolean = false,
+    val batteryUnrestricted: Boolean = false
 )
 
 class SaraViewModel(application: Application) : AndroidViewModel(application) {
@@ -119,6 +121,18 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
         refreshPermissions()
         refreshCooldownCount()
         viewModelScope.launch {
+            val prefs = repository.preferences.first()
+            if (prefs.floatingEnabled &&
+                PermissionHelper.hasOverlayPermission(app) &&
+                !SaraForegroundService.isRunning.value
+            ) {
+                val startIntent = Intent(app, SaraForegroundService::class.java).apply {
+                    action = SaraForegroundService.ACTION_START
+                }
+                runCatching { ContextCompat.startForegroundService(app, startIntent) }
+            }
+        }
+        viewModelScope.launch {
             voiceEngine.isListening.collect { listening ->
                 if (listening) {
                     _voiceState.value = VoiceState.LISTENING
@@ -144,14 +158,23 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshPermissions() {
+        val overlayGranted = PermissionHelper.hasOverlayPermission(app)
         _permissions.value = PermissionsSnapshot(
             mic = PermissionHelper.hasMicPermission(app),
             notifications = PermissionHelper.hasNotificationPermission(app),
             calls = PermissionHelper.hasCallPermission(app),
             contacts = PermissionHelper.hasContactsPermission(app),
-            overlay = PermissionHelper.hasOverlayPermission(app),
-            accessibility = PermissionHelper.isAccessibilityEnabled()
+            overlay = overlayGranted,
+            accessibility = PermissionHelper.isAccessibilityEnabled(),
+            batteryUnrestricted = PermissionHelper.isIgnoringBatteryOptimizations(app)
         )
+        // Auto-restore capsule if user left Top Capsule enabled and OS restarted the process
+        if (overlayGranted && preferences.value.floatingEnabled && !SaraForegroundService.isRunning.value) {
+            val startIntent = Intent(app, SaraForegroundService::class.java).apply {
+                action = SaraForegroundService.ACTION_START
+            }
+            runCatching { ContextCompat.startForegroundService(app, startIntent) }
+        }
     }
 
     fun refreshCooldownCount() {

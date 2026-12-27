@@ -21,6 +21,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccessibilityNew
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Contacts
@@ -103,6 +104,7 @@ fun SettingsScreen(
     onRequestContacts: () -> Unit,
     onOpenOverlaySettings: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
+    onOpenBatterySettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     LazyColumn(
@@ -624,6 +626,16 @@ fun SettingsScreen(
                     actionLabel = strings.openSettings,
                     strings = strings,
                     onAction = onOpenAccessibilitySettings
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(vertical = 8.dp))
+                PermissionRow(
+                    icon = Icons.Filled.BatteryChargingFull,
+                    title = strings.permBattery,
+                    description = strings.permBatteryDesc,
+                    granted = permissions.batteryUnrestricted,
+                    actionLabel = strings.openSettings,
+                    strings = strings,
+                    onAction = onOpenBatterySettings
                 )
             }
         }

@@ -1,5 +1,6 @@
 package com.example.service
 
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,6 +8,8 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.os.SystemClock
+import android.widget.Toast
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -90,6 +93,7 @@ class SaraForegroundService : Service() {
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
+    private var stoppedByUser = false
 
     override fun onCreate() {
         super.onCreate()
@@ -123,6 +127,8 @@ class SaraForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                stoppedByUser = true
+                scope.launch { repository.preferencesRepo.setFloatingEnabled(false) }
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -142,14 +148,42 @@ class SaraForegroundService : Service() {
                 stopProjection()
             }
             ACTION_SPEAK_NOW -> {
+                if (capsuleRoot == null && PermissionHelper.hasOverlayPermission(this)) {
+                    showFloatingCapsule()
+                }
                 triggerVoiceQueryFromOverlay()
+            }
+            ACTION_SHOW_CAPSULE -> {
+                if (PermissionHelper.hasOverlayPermission(this)) {
+                    if (capsuleRoot == null) {
+                        showFloatingCapsule()
+                    } else {
+                        capsuleParams?.let { p ->
+                            p.x = 0
+                            p.y = dp(10)
+                            runCatching { windowManager.updateViewLayout(capsuleRoot, p) }
+                        }
+                        capsuleRoot?.visibility = View.VISIBLE
+                    }
+                } else {
+                    Toast.makeText(this, "Allow 'Display over other apps' in Settings first.", Toast.LENGTH_LONG).show()
+                    PermissionHelper.openOverlaySettings(this)
+                }
+            }
+            ACTION_TOGGLE_VISION -> {
+                toggleScreenVisionFromOverlay()
             }
             ACTION_REFRESH_WAKE_WORD -> {
                 syncWakeWordState()
             }
             else -> {
-                if (capsuleRoot == null && PermissionHelper.hasOverlayPermission(this)) {
-                    showFloatingCapsule()
+                stoppedByUser = false
+                if (PermissionHelper.hasOverlayPermission(this)) {
+                    if (capsuleRoot == null) {
+                        showFloatingCapsule()
+                    } else {
+                        capsuleRoot?.visibility = View.VISIBLE
+                    }
                 }
                 syncWakeWordState()
             }
@@ -157,24 +191,72 @@ class SaraForegroundService : Service() {
         return START_STICKY
     }
 
-    private fun startForegroundSafe(includeProjection: Boolean) {
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        if (!stoppedByUser) {
+            scheduleRestartAlarm()
+        }
+    }
+
+    private fun scheduleRestartAlarm() {
+        runCatching {
+            val restartIntent = Intent(this, SaraBootReceiver::class.java).apply {
+                action = SaraBootReceiver.ACTION_RESTART_SERVICE
+            }
+            val pi = PendingIntent.getBroadcast(
+                this,
+                1009,
+                restartIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val am = getSystemService(AlarmManager::class.java)
+            am?.set(
+                AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                SystemClock.elapsedRealtime() + 1800L,
+                pi
+            )
+        }
+    }
+
+    private fun startForegroundSafe(includeProjection: Boolean, includeMic: Boolean = false) {
         val notification = buildNotification(isVisionActive.value)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            var types = 0
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && PermissionHelper.hasMicPermission(this)) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            if (includeMic && PermissionHelper.hasMicPermission(this)) {
                 types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
             }
-            if (includeProjection && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            if (includeProjection) {
+                types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            }
+            val ok = runCatching { startForeground(NOTIFICATION_ID, notification, types) }.isSuccess
+            if (!ok) {
+                // Always fall back cleanly to SPECIAL_USE so background/tile launches never crash
+                runCatching {
+                    startForeground(
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                    )
+                }.onFailure {
+                    runCatching { startForeground(NOTIFICATION_ID, notification) }
+                }
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            var types = 0
+            if (includeMic && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && PermissionHelper.hasMicPermission(this)) {
+                types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            }
+            if (includeProjection) {
                 types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
             }
             if (types != 0) {
                 runCatching { startForeground(NOTIFICATION_ID, notification, types) }
-                    .onFailure { startForeground(NOTIFICATION_ID, notification) }
+                    .onFailure { runCatching { startForeground(NOTIFICATION_ID, notification) } }
             } else {
-                startForeground(NOTIFICATION_ID, notification)
+                runCatching { startForeground(NOTIFICATION_ID, notification) }
             }
         } else {
-            startForeground(NOTIFICATION_ID, notification)
+            runCatching { startForeground(NOTIFICATION_ID, notification) }
         }
     }
 
@@ -200,6 +282,18 @@ class SaraForegroundService : Service() {
             Intent(this, MainActivity::class.java).apply { addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP) },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+        val speakIntent = PendingIntent.getService(
+            this,
+            3,
+            Intent(this, SaraForegroundService::class.java).apply { action = ACTION_SPEAK_NOW },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val showBarIntent = PendingIntent.getService(
+            this,
+            4,
+            Intent(this, SaraForegroundService::class.java).apply { action = ACTION_SHOW_CAPSULE },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
         val stopIntent = PendingIntent.getService(
             this,
             2,
@@ -214,6 +308,8 @@ class SaraForegroundService : Service() {
             )
             .setContentIntent(openIntent)
             .setOngoing(true)
+            .addAction(0, "Speak", speakIntent)
+            .addAction(0, "Capsule", showBarIntent)
             .addAction(0, "Stop", stopIntent)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
@@ -369,11 +465,11 @@ class SaraForegroundService : Service() {
             WindowManager.LayoutParams.WRAP_CONTENT,
             overlayType,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = dp(42)
+            y = dp(10)
         }
 
         // Draggable pill + tap-to-expand gesture
@@ -394,7 +490,7 @@ class SaraForegroundService : Service() {
                     val dx = (event.rawX - touchStartX).toInt()
                     val dy = (event.rawY - touchStartY).toInt()
                     params.x = initialX + dx
-                    params.y = (initialY + dy).coerceAtLeast(dp(12))
+                    params.y = (initialY + dy).coerceAtLeast(dp(4))
                     runCatching { windowManager.updateViewLayout(container, params) }
                     true
                 }
@@ -413,7 +509,16 @@ class SaraForegroundService : Service() {
 
         capsuleRoot = container
         capsuleParams = params
-        runCatching { windowManager.addView(container, params) }
+        runCatching {
+            windowManager.addView(container, params)
+        }.onFailure { err ->
+            capsuleRoot = null
+            Toast.makeText(
+                this,
+                "Floating capsule error: ${err.message ?: "Enable Display Over Apps"}",
+                Toast.LENGTH_LONG
+            ).show()
+        }
     }
 
     private fun buildCircleIconButton(
@@ -827,9 +932,13 @@ class SaraForegroundService : Service() {
         mainHandler.removeCallbacksAndMessages(null)
         capsuleRoot?.let { runCatching { windowManager.removeView(it) } }
         capsuleRoot = null
-        val repoRef = repository
-        kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
-            runCatching { repoRef.preferencesRepo.setFloatingEnabled(false) }
+        if (stoppedByUser) {
+            val repoRef = repository
+            kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                runCatching { repoRef.preferencesRepo.setFloatingEnabled(false) }
+            }
+        } else {
+            scheduleRestartAlarm()
         }
         scope.cancel()
     }
@@ -840,6 +949,8 @@ class SaraForegroundService : Service() {
         const val ACTION_START = "com.example.sara.ACTION_START"
         const val ACTION_STOP = "com.example.sara.ACTION_STOP"
         const val ACTION_SPEAK_NOW = "com.example.sara.ACTION_SPEAK_NOW"
+        const val ACTION_SHOW_CAPSULE = "com.example.sara.ACTION_SHOW_CAPSULE"
+        const val ACTION_TOGGLE_VISION = "com.example.sara.ACTION_TOGGLE_VISION"
         const val ACTION_REFRESH_WAKE_WORD = "com.example.sara.ACTION_REFRESH_WAKE_WORD"
         const val ACTION_ENABLE_PROJECTION = "com.example.sara.ACTION_ENABLE_PROJECTION"
         const val ACTION_DISABLE_PROJECTION = "com.example.sara.ACTION_DISABLE_PROJECTION"
