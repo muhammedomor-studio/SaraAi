@@ -313,7 +313,8 @@ private fun SaraAppRoot(viewModel: SaraViewModel) {
                                     onSetActive = viewModel::setActiveProvider,
                                     onSaveConfig = viewModel::saveProviderConfig,
                                     onClearKey = viewModel::clearProviderKey,
-                                    onTestConnection = viewModel::testProviderConnection
+                                    onTestConnection = viewModel::testProviderConnection,
+                                    onRefreshModels = viewModel::refreshLiveModels
                                 )
 
                                 AppTab.SETTINGS -> SettingsScreen(

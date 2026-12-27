@@ -664,6 +664,9 @@ class SaraForegroundService : Service() {
                 memories = memories,
                 history = history,
                 imageBase64Jpeg = screenshotB64,
+                onModelsDiscovered = { provider, models, best ->
+                    repository.keyVault.updateDiscoveredModels(provider, models, best)
+                },
                 onTryingFallback = { fallbackProvider, _ ->
                     statusLabel?.text = "Trying ${fallbackProvider.displayName}..."
                 }

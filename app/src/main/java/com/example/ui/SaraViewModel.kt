@@ -17,6 +17,7 @@ import com.example.data.AppTab
 import com.example.data.ConfirmationMode
 import com.example.data.ConnectionStatus
 import com.example.data.MemoryCategory
+import com.example.data.ModelTier
 import com.example.data.PendingActionConfirmation
 import com.example.data.ProviderKeyState
 import com.example.data.ScreenVisionMode
@@ -224,10 +225,58 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // ---- Vault / BYOK Keys ----
-    fun saveProviderConfig(provider: AiProvider, apiKey: String, model: String) {
-        repository.keyVault.saveProviderConfig(provider, apiKey, model)
+    fun saveProviderConfig(
+        provider: AiProvider,
+        apiKey: String,
+        modelTier: ModelTier,
+        customModel: String
+    ) {
+        val trimmedKey = apiKey.trim()
+        repository.keyVault.saveProviderConfig(provider, trimmedKey, modelTier, customModel)
         val strings = StringsProvider.forLanguage(preferences.value.language)
         _toastEvent.tryEmit(strings.keySavedToast)
+        if (trimmedKey.isNotBlank()) {
+            refreshLiveModels(provider, trimmedKey, modelTier, customModel)
+        }
+    }
+
+    fun refreshLiveModels(
+        provider: AiProvider,
+        apiKeyInput: String = "",
+        modelTier: ModelTier? = null,
+        customModel: String? = null
+    ) {
+        val strings = StringsProvider.forLanguage(preferences.value.language)
+        val existing = repository.keyVault.getConfig(provider)
+        val key = apiKeyInput.trim().ifBlank { existing.apiKey }
+        if (key.isBlank()) {
+            repository.keyVault.updateConnectionStatus(
+                provider,
+                ConnectionStatus.Error(strings.keyMissingError)
+            )
+            return
+        }
+        val activeTier = modelTier ?: existing.modelTier
+        val activeCustom = (customModel ?: existing.model).trim()
+        repository.keyVault.setRefreshingModels(provider, true)
+
+        viewModelScope.launch {
+            val result = aiClient.fetchLiveModels(provider, key, forceRefresh = true)
+            result.onSuccess { catalog ->
+                val bestModel = when (activeTier) {
+                    ModelTier.PAID_PRO -> catalog.rankedForPro.firstOrNull()
+                    ModelTier.CUSTOM -> activeCustom.ifBlank { catalog.rankedForFree.firstOrNull() }
+                    ModelTier.AUTO_FREE -> catalog.rankedForFree.firstOrNull()
+                } ?: provider.defaultModel
+                repository.keyVault.updateDiscoveredModels(provider, catalog.allChatModels, bestModel)
+            }.onFailure { err ->
+                repository.keyVault.setRefreshingModels(provider, false)
+                val msg = err.message
+                if (!msg.isNullOrBlank()) {
+                    _toastEvent.tryEmit(msg)
+                }
+            }
+        }
     }
 
     fun clearProviderKey(provider: AiProvider) {
@@ -236,7 +285,12 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
         _toastEvent.tryEmit(strings.keyClearedToast)
     }
 
-    fun testProviderConnection(provider: AiProvider, apiKeyInput: String, modelInput: String) {
+    fun testProviderConnection(
+        provider: AiProvider,
+        apiKeyInput: String,
+        modelTier: ModelTier,
+        customModel: String
+    ) {
         val strings = StringsProvider.forLanguage(preferences.value.language)
         val key = apiKeyInput.trim().ifBlank { repository.keyVault.getConfig(provider).apiKey }
         if (key.isBlank()) {
@@ -246,14 +300,22 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
             )
             return
         }
-        val model = modelInput.trim().ifBlank { provider.defaultModel }
-        repository.keyVault.saveProviderConfig(provider, key, model)
+        val trimmedCustom = customModel.trim()
+        repository.keyVault.saveProviderConfig(provider, key, modelTier, trimmedCustom)
         repository.keyVault.updateConnectionStatus(provider, ConnectionStatus.Testing)
 
         viewModelScope.launch {
-            val result = aiClient.testConnection(provider, key, model)
-            result.onSuccess { msg ->
-                MultiProviderAiClient.clearModelCooldown(provider, model)
+            val result = aiClient.testConnection(
+                provider = provider,
+                apiKey = key,
+                modelTier = modelTier,
+                customModel = trimmedCustom,
+                onModelsDiscovered = { models, best ->
+                    repository.keyVault.updateDiscoveredModels(provider, models, best)
+                }
+            )
+            result.onSuccess { (usedModel, msg) ->
+                MultiProviderAiClient.clearModelCooldown(provider, usedModel)
                 refreshCooldownCount()
                 repository.keyVault.updateConnectionStatus(provider, ConnectionStatus.Success(msg))
             }.onFailure { err ->
@@ -437,6 +499,9 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
                 userPrompt = query,
                 memories = memoriesSnapshot,
                 history = historySnapshot,
+                onModelsDiscovered = { provider, models, best ->
+                    repository.keyVault.updateDiscoveredModels(provider, models, best)
+                },
                 onTryingFallback = { fallbackProvider, fallbackModel ->
                     _statusHint.value = if (prefs.language == AppLanguage.BENGALI) {
                         "মডেল ব্যস্ত — চেষ্টা করছি: ${fallbackProvider.displayName} ($fallbackModel)"

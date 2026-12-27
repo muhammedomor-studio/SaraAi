@@ -12,8 +12,8 @@ enum class AiProvider(
         id = "gemini",
         displayName = "Gemini",
         vendorLabel = "Google AI",
-        defaultModel = "gemini-2.5-flash",
-        suggestedModels = listOf("gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"),
+        defaultModel = "gemini-3.8-flash",
+        suggestedModels = listOf("gemini-3.8-flash", "gemini-2.5-flash", "gemini-2.5-pro"),
         supportsVision = true
     ),
     OPENAI(
@@ -152,10 +152,25 @@ data class UserPreferences(
     val screenVisionEnabled: Boolean = false
 )
 
+enum class ModelTier(val id: String) {
+    AUTO_FREE("auto_free"),
+    PAID_PRO("paid_pro"),
+    CUSTOM("custom");
+
+    companion object {
+        fun fromId(id: String?): ModelTier =
+            entries.firstOrNull { it.id == id } ?: AUTO_FREE
+    }
+}
+
 data class ProviderKeyState(
     val provider: AiProvider,
     val apiKey: String = "",
-    val model: String = provider.defaultModel,
+    val model: String = "",
+    val modelTier: ModelTier = ModelTier.AUTO_FREE,
+    val autoDetectedModel: String = "",
+    val liveModels: List<String> = emptyList(),
+    val isRefreshingModels: Boolean = false,
     val connectionStatus: ConnectionStatus = ConnectionStatus.Idle
 ) {
     val isConfigured: Boolean get() = apiKey.isNotBlank()

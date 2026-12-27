@@ -15,8 +15,8 @@ import javax.crypto.spec.GCMParameterSpec
 
 /**
  * Hardware-backed AES-GCM encrypted local vault for end-user BYOK AI provider keys.
- * All keys remain exclusively on the user's device and are never transmitted except
- * to the selected provider endpoint.
+ * Persists user's preferred model tier (Auto Free / Paid Pro / Custom) and caches the
+ * latest auto-discovered model ID returned by the provider's live Models API.
  */
 class EncryptedKeyVault(context: Context) {
 
@@ -70,9 +70,16 @@ class EncryptedKeyVault(context: Context) {
     private fun loadAllConfigs(): Map<AiProvider, ProviderKeyState> {
         return AiProvider.entries.associateWith { provider ->
             val key = decrypt(prefs.getString(keyPrefName(provider), null))
-            val model = prefs.getString(modelPrefName(provider), provider.defaultModel)
-                ?.takeIf { it.isNotBlank() } ?: provider.defaultModel
-            ProviderKeyState(provider = provider, apiKey = key, model = model)
+            val customModel = prefs.getString(modelPrefName(provider), "").orEmpty()
+            val tier = ModelTier.fromId(prefs.getString(tierPrefName(provider), ModelTier.AUTO_FREE.id))
+            val detected = prefs.getString(detectedPrefName(provider), "").orEmpty()
+            ProviderKeyState(
+                provider = provider,
+                apiKey = key,
+                model = customModel,
+                modelTier = tier,
+                autoDetectedModel = detected
+            )
         }
     }
 
@@ -80,33 +87,77 @@ class EncryptedKeyVault(context: Context) {
         return _configs.value[provider] ?: ProviderKeyState(provider = provider)
     }
 
-    fun saveProviderConfig(provider: AiProvider, apiKey: String, model: String) {
+    fun saveProviderConfig(
+        provider: AiProvider,
+        apiKey: String,
+        modelTier: ModelTier,
+        customModel: String
+    ) {
         val trimmedKey = apiKey.trim()
-        val trimmedModel = model.trim().ifBlank { provider.defaultModel }
+        val trimmedCustom = customModel.trim()
         val editor = prefs.edit()
         if (trimmedKey.isBlank()) {
             editor.remove(keyPrefName(provider))
+            editor.remove(detectedPrefName(provider))
         } else {
             editor.putString(keyPrefName(provider), encrypt(trimmedKey))
         }
-        editor.putString(modelPrefName(provider), trimmedModel)
+        editor.putString(tierPrefName(provider), modelTier.id)
+        editor.putString(modelPrefName(provider), trimmedCustom)
         editor.apply()
 
+        val current = getConfig(provider)
         val updated = _configs.value.toMutableMap()
-        updated[provider] = ProviderKeyState(
-            provider = provider,
+        updated[provider] = current.copy(
             apiKey = trimmedKey,
-            model = trimmedModel,
+            modelTier = modelTier,
+            model = trimmedCustom,
+            autoDetectedModel = if (trimmedKey.isBlank()) "" else current.autoDetectedModel,
+            liveModels = if (trimmedKey.isBlank()) emptyList() else current.liveModels,
             connectionStatus = ConnectionStatus.Idle
         )
         _configs.value = updated
     }
 
-    fun clearProviderKey(provider: AiProvider) {
-        prefs.edit().remove(keyPrefName(provider)).apply()
+    fun updateDiscoveredModels(
+        provider: AiProvider,
+        models: List<String>,
+        bestModel: String
+    ) {
+        if (bestModel.isNotBlank()) {
+            prefs.edit().putString(detectedPrefName(provider), bestModel).apply()
+        }
         val current = getConfig(provider)
         val updated = _configs.value.toMutableMap()
-        updated[provider] = current.copy(apiKey = "", connectionStatus = ConnectionStatus.Idle)
+        updated[provider] = current.copy(
+            liveModels = models,
+            autoDetectedModel = bestModel.ifBlank { current.autoDetectedModel },
+            isRefreshingModels = false
+        )
+        _configs.value = updated
+    }
+
+    fun setRefreshingModels(provider: AiProvider, refreshing: Boolean) {
+        val current = getConfig(provider)
+        val updated = _configs.value.toMutableMap()
+        updated[provider] = current.copy(isRefreshingModels = refreshing)
+        _configs.value = updated
+    }
+
+    fun clearProviderKey(provider: AiProvider) {
+        prefs.edit()
+            .remove(keyPrefName(provider))
+            .remove(detectedPrefName(provider))
+            .apply()
+        val current = getConfig(provider)
+        val updated = _configs.value.toMutableMap()
+        updated[provider] = current.copy(
+            apiKey = "",
+            autoDetectedModel = "",
+            liveModels = emptyList(),
+            isRefreshingModels = false,
+            connectionStatus = ConnectionStatus.Idle
+        )
         _configs.value = updated
     }
 
@@ -119,6 +170,8 @@ class EncryptedKeyVault(context: Context) {
 
     private fun keyPrefName(provider: AiProvider) = "enc_key_${provider.id}"
     private fun modelPrefName(provider: AiProvider) = "model_${provider.id}"
+    private fun tierPrefName(provider: AiProvider) = "tier_${provider.id}"
+    private fun detectedPrefName(provider: AiProvider) = "detected_${provider.id}"
 
     companion object {
         private const val PREFS_NAME = "sara_encrypted_vault"

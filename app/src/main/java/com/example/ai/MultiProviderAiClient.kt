@@ -4,6 +4,7 @@ import com.example.data.ActionType
 import com.example.data.AiProvider
 import com.example.data.AppLanguage
 import com.example.data.MemoryCategory
+import com.example.data.ModelTier
 import com.example.data.ParsedAssistantReply
 import com.example.data.ProviderKeyState
 import com.example.data.db.ConversationMessage
@@ -28,6 +29,12 @@ data class AssistantCallOutcome(
     val triedSummary: String = ""
 )
 
+data class LiveModelCatalog(
+    val allChatModels: List<String>,
+    val rankedForFree: List<String>,
+    val rankedForPro: List<String>
+)
+
 class MultiProviderAiClient {
 
     private val client = OkHttpClient.Builder()
@@ -38,55 +45,281 @@ class MultiProviderAiClient {
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
-    suspend fun testConnection(
+    /**
+     * Queries the provider's live Models API so Sara automatically adopts new free/fast
+     * or flagship/paid models as soon as they launch—never stuck on deprecated IDs.
+     */
+    suspend fun fetchLiveModels(
         provider: AiProvider,
         apiKey: String,
-        model: String
-    ): Result<String> = withContext(Dispatchers.IO) {
+        forceRefresh: Boolean = false
+    ): Result<LiveModelCatalog> = withContext(Dispatchers.IO) {
         if (apiKey.isBlank()) {
             return@withContext Result.failure(IllegalArgumentException("API key is empty."))
         }
+        val cacheKey = "${provider.id}:${apiKey.hashCode()}"
+        val now = System.currentTimeMillis()
+        if (!forceRefresh) {
+            val cached = catalogCache[cacheKey]
+            if (cached != null && now - cached.fetchedAt < CATALOG_CACHE_TTL_MS) {
+                return@withContext Result.success(cached.catalog)
+            }
+        }
+
         runCatching {
-            val targetModel = model.trim().ifBlank { provider.defaultModel }
-            val pingPrompt = "Reply with only: Connected."
-            val text = when (provider) {
-                AiProvider.GEMINI -> callGemini(
-                    apiKey = apiKey,
-                    model = targetModel,
-                    systemPrompt = "You are a connectivity test assistant.",
-                    history = emptyList(),
-                    userPrompt = pingPrompt,
-                    imageBase64Jpeg = null
-                )
-                AiProvider.OPENAI -> callOpenAi(
-                    apiKey = apiKey,
-                    model = targetModel,
-                    systemPrompt = "You are a connectivity test assistant.",
-                    history = emptyList(),
-                    userPrompt = pingPrompt,
-                    imageBase64Jpeg = null
-                )
-                AiProvider.CLAUDE -> callClaude(
-                    apiKey = apiKey,
-                    model = targetModel,
-                    systemPrompt = "You are a connectivity test assistant.",
-                    history = emptyList(),
-                    userPrompt = pingPrompt,
-                    imageBase64Jpeg = null
-                )
+            val rawIds = when (provider) {
+                AiProvider.GEMINI -> fetchGeminiModels(apiKey)
+                AiProvider.OPENAI -> fetchOpenAiModels(apiKey)
+                AiProvider.CLAUDE -> fetchClaudeModels(apiKey)
+            }.distinct()
+
+            if (rawIds.isEmpty()) {
+                error("No chat-capable models returned by ${provider.displayName}.")
             }
-            if (text.isBlank()) {
-                "${provider.displayName} responded with empty text."
-            } else {
-                "${provider.displayName} ($targetModel) connected."
-            }
+
+            val freeRanked = rankModels(provider, rawIds, preferPro = false)
+            val proRanked = rankModels(provider, rawIds, preferPro = true)
+            val catalog = LiveModelCatalog(
+                allChatModels = freeRanked,
+                rankedForFree = freeRanked,
+                rankedForPro = proRanked
+            )
+            catalogCache[cacheKey] = CachedCatalog(catalog, now)
+            catalog
         }
     }
 
+    private fun fetchGeminiModels(apiKey: String): List<String> {
+        val url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=$apiKey"
+        val request = Request.Builder().url(url).get().build()
+        client.newCall(request).execute().use { response ->
+            val raw = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                throw IllegalStateException(extractErrorMessage(raw, "Gemini Models HTTP ${response.code}"))
+            }
+            val modelsArray = JSONObject(raw).optJSONArray("models") ?: return emptyList()
+            val excluded = listOf(
+                "embedding", "aqa", "imagen", "veo", "tts", "audio", "whisper",
+                "vision-only", "live", "native-audio", "robotics", "computer-use",
+                "banana", "image-gen", "learnlm"
+            )
+            val result = mutableListOf<String>()
+            for (i in 0 until modelsArray.length()) {
+                val obj = modelsArray.optJSONObject(i) ?: continue
+                val methods = obj.optJSONArray("supportedGenerationMethods") ?: continue
+                var supportsGenerate = false
+                for (m in 0 until methods.length()) {
+                    if (methods.optString(m) == "generateContent") {
+                        supportsGenerate = true
+                        break
+                    }
+                }
+                if (!supportsGenerate) continue
+                val name = obj.optString("name").removePrefix("models/").trim()
+                val lower = name.lowercase()
+                if (name.startsWith("gemini", ignoreCase = true) && excluded.none { lower.contains(it) }) {
+                    result.add(name)
+                }
+            }
+            return result
+        }
+    }
+
+    private fun fetchOpenAiModels(apiKey: String): List<String> {
+        val request = Request.Builder()
+            .url("https://api.openai.com/v1/models")
+            .header("Authorization", "Bearer $apiKey")
+            .get()
+            .build()
+        client.newCall(request).execute().use { response ->
+            val raw = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                throw IllegalStateException(extractErrorMessage(raw, "OpenAI Models HTTP ${response.code}"))
+            }
+            val data = JSONObject(raw).optJSONArray("data") ?: return emptyList()
+            val excluded = listOf(
+                "embedding", "whisper", "tts", "dall-e", "image", "realtime",
+                "audio", "transcribe", "moderation", "instruct", "babbage", "davinci", "codex"
+            )
+            val result = mutableListOf<String>()
+            for (i in 0 until data.length()) {
+                val id = data.optJSONObject(i)?.optString("id")?.trim().orEmpty()
+                val lower = id.lowercase()
+                val isChat = lower.startsWith("gpt-") || lower.startsWith("o1") ||
+                    lower.startsWith("o3") || lower.startsWith("o4")
+                if (isChat && excluded.none { lower.contains(it) }) {
+                    result.add(id)
+                }
+            }
+            return result
+        }
+    }
+
+    private fun fetchClaudeModels(apiKey: String): List<String> {
+        val request = Request.Builder()
+            .url("https://api.anthropic.com/v1/models?limit=100")
+            .header("x-api-key", apiKey)
+            .header("anthropic-version", "2023-06-01")
+            .get()
+            .build()
+        client.newCall(request).execute().use { response ->
+            val raw = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                throw IllegalStateException(extractErrorMessage(raw, "Claude Models HTTP ${response.code}"))
+            }
+            val data = JSONObject(raw).optJSONArray("data") ?: return emptyList()
+            val result = mutableListOf<String>()
+            for (i in 0 until data.length()) {
+                val id = data.optJSONObject(i)?.optString("id")?.trim().orEmpty()
+                if (id.startsWith("claude", ignoreCase = true)) {
+                    result.add(id)
+                }
+            }
+            return result
+        }
+    }
+
+    private fun rankModels(
+        provider: AiProvider,
+        models: List<String>,
+        preferPro: Boolean
+    ): List<String> {
+        return models.sortedByDescending { model ->
+            val lower = model.lowercase()
+            val versionScore = extractVersionScore(lower)
+            val tierScore = when (provider) {
+                AiProvider.GEMINI -> {
+                    val isFlashLite = lower.contains("flash-lite") || lower.contains("lite")
+                    val isFlash = lower.contains("flash")
+                    val isPro = lower.contains("pro")
+                    if (preferPro) {
+                        when {
+                            isPro -> 400
+                            isFlash && !isFlashLite -> 220
+                            else -> 100
+                        }
+                    } else {
+                        when {
+                            isFlash && !isFlashLite -> 420
+                            isFlashLite -> 320
+                            isPro -> 180
+                            else -> 100
+                        }
+                    }
+                }
+                AiProvider.OPENAI -> {
+                    val isMini = lower.contains("mini") || lower.contains("nano")
+                    if (preferPro) {
+                        if (!isMini) 360 else 180
+                    } else {
+                        if (isMini) 360 else 180
+                    }
+                }
+                AiProvider.CLAUDE -> {
+                    val isHaiku = lower.contains("haiku")
+                    val isSonnet = lower.contains("sonnet")
+                    val isOpus = lower.contains("opus")
+                    if (preferPro) {
+                        when {
+                            isOpus -> 400
+                            isSonnet -> 340
+                            else -> 180
+                        }
+                    } else {
+                        when {
+                            isHaiku -> 380
+                            isSonnet -> 300
+                            else -> 180
+                        }
+                    }
+                }
+            }
+            val stabilityPenalty = when {
+                lower.contains("exp") -> -35
+                lower.contains("preview") -> -15
+                lower.contains("latest") -> 25
+                else -> 0
+            }
+            versionScore * 10 + tierScore + stabilityPenalty
+        }
+    }
+
+    private fun extractVersionScore(lowerModel: String): Double {
+        val match = VERSION_REGEX.find(lowerModel) ?: return 1.0
+        val major = match.groupValues.getOrNull(1)?.toDoubleOrNull() ?: 1.0
+        val minor = match.groupValues.getOrNull(2)?.toDoubleOrNull() ?: 0.0
+        return major * 100.0 + minor * 10.0
+    }
+
+    suspend fun testConnection(
+        provider: AiProvider,
+        apiKey: String,
+        modelTier: ModelTier,
+        customModel: String,
+        onModelsDiscovered: ((List<String>, String) -> Unit)? = null
+    ): Result<Pair<String, String>> = withContext(Dispatchers.IO) {
+        if (apiKey.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("API key is empty."))
+        }
+
+        val liveCatalog = fetchLiveModels(provider, apiKey, forceRefresh = true).getOrNull()
+        val orderedModels = resolveOrderedModels(
+            provider = provider,
+            modelTier = modelTier,
+            customModel = customModel,
+            catalog = liveCatalog
+        )
+        val bestModel = orderedModels.firstOrNull() ?: provider.defaultModel
+        if (liveCatalog != null && onModelsDiscovered != null) {
+            withContext(Dispatchers.Main) {
+                onModelsDiscovered(liveCatalog.allChatModels, bestModel)
+            }
+        }
+
+        var lastError: String? = null
+        for (candidate in orderedModels.take(6)) {
+            val attempt = runCatching {
+                val pingPrompt = "Reply with only: Connected."
+                val text = when (provider) {
+                    AiProvider.GEMINI -> callGemini(
+                        apiKey, candidate, "You are a connectivity test assistant.", emptyList(), pingPrompt, null
+                    )
+                    AiProvider.OPENAI -> callOpenAi(
+                        apiKey, candidate, "You are a connectivity test assistant.", emptyList(), pingPrompt, null
+                    )
+                    AiProvider.CLAUDE -> callClaude(
+                        apiKey, candidate, "You are a connectivity test assistant.", emptyList(), pingPrompt, null
+                    )
+                }
+                if (text.isBlank()) {
+                    "${provider.displayName} ($candidate) responded."
+                } else {
+                    "${provider.displayName} ($candidate) connected."
+                }
+            }
+            if (attempt.isSuccess) {
+                clearModelCooldown(provider, candidate)
+                if (onModelsDiscovered != null) {
+                    withContext(Dispatchers.Main) {
+                        onModelsDiscovered(liveCatalog?.allChatModels ?: listOf(candidate), candidate)
+                    }
+                }
+                return@withContext Result.success(candidate to attempt.getOrThrow())
+            } else {
+                val err = attempt.exceptionOrNull()
+                lastError = err?.message ?: "Connection failed"
+                if (shouldCooldownOnError(err, lastError)) {
+                    markCooldown(provider, candidate)
+                }
+            }
+        }
+        Result.failure(IllegalStateException(lastError ?: "Could not connect to ${provider.displayName}."))
+    }
+
     /**
-     * Tries the user's selected provider + model first, then alternates following
-     * the custom fallback priority order. Any model returning busy/rate-limited/timeout
-     * enters a 2-minute cooldown so subsequent requests jump straight to healthy models.
+     * Tries live auto-discovered models from the preferred provider first (respecting Auto Free /
+     * Paid Pro / Custom tier), then falls back across every other configured provider.
+     * Deprecated/busy models are automatically skipped and cooled down for 2 minutes.
      */
     suspend fun askWithFallback(
         preferredProvider: AiProvider,
@@ -97,9 +330,34 @@ class MultiProviderAiClient {
         memories: List<MemoryEntry>,
         history: List<ConversationMessage>,
         imageBase64Jpeg: String? = null,
+        onModelsDiscovered: ((AiProvider, List<String>, String) -> Unit)? = null,
         onTryingFallback: ((AiProvider, String) -> Unit)? = null
     ): Result<AssistantCallOutcome> = withContext(Dispatchers.IO) {
-        val candidates = buildCandidateQueue(preferredProvider, priorityOrder, allConfigs)
+        val candidates = mutableListOf<ModelCandidate>()
+        val orderedProviders = (listOf(preferredProvider) + priorityOrder + AiProvider.entries).distinct()
+
+        for (provider in orderedProviders) {
+            val config = allConfigs[provider] ?: continue
+            if (!config.isConfigured) continue
+
+            val catalog = fetchLiveModels(provider, config.apiKey, forceRefresh = false).getOrNull()
+            val models = resolveOrderedModels(
+                provider = provider,
+                modelTier = config.modelTier,
+                customModel = config.model,
+                catalog = catalog,
+                cachedBest = config.autoDetectedModel
+            )
+            if (catalog != null && models.isNotEmpty() && onModelsDiscovered != null) {
+                withContext(Dispatchers.Main) {
+                    onModelsDiscovered(provider, catalog.allChatModels, models.first())
+                }
+            }
+            for (m in models.take(6)) {
+                candidates.add(ModelCandidate(provider, config.apiKey, m))
+            }
+        }
+
         if (candidates.isEmpty()) {
             return@withContext Result.failure(
                 IllegalStateException("No API key configured for any AI provider.")
@@ -107,21 +365,19 @@ class MultiProviderAiClient {
         }
 
         val now = System.currentTimeMillis()
-        // Prefer candidates NOT currently in cooldown; if all are cooling down, still try them all.
-        val healthyCandidates = candidates.filter { !isInCooldown(it.provider, it.model, now) }
-        val orderedAttempts = if (healthyCandidates.isNotEmpty()) {
-            healthyCandidates + candidates.filter { isInCooldown(it.provider, it.model, now) }
+        val healthy = candidates.filter { !isInCooldown(it.provider, it.model, now) }
+        val attemptList = if (healthy.isNotEmpty()) {
+            healthy + candidates.filter { isInCooldown(it.provider, it.model, now) }
         } else {
             candidates
         }
 
         val errors = mutableListOf<String>()
-
-        for ((index, candidate) in orderedAttempts.withIndex()) {
+        for ((index, candidate) in attemptList.withIndex()) {
             val isFallback = index > 0 || candidate.provider != preferredProvider
-            if (isFallback) {
+            if (isFallback && onTryingFallback != null) {
                 withContext(Dispatchers.Main) {
-                    onTryingFallback?.invoke(candidate.provider, candidate.model)
+                    onTryingFallback(candidate.provider, candidate.model)
                 }
             }
 
@@ -159,9 +415,31 @@ class MultiProviderAiClient {
 
         Result.failure(
             IllegalStateException(
-                "All configured models are busy or unavailable.\n${errors.take(3).joinToString("\n")}"
+                "All configured live models are busy or unavailable.\n${errors.take(3).joinToString("\n")}"
             )
         )
+    }
+
+    private fun resolveOrderedModels(
+        provider: AiProvider,
+        modelTier: ModelTier,
+        customModel: String,
+        catalog: LiveModelCatalog?,
+        cachedBest: String = ""
+    ): List<String> {
+        val rankedFromApi = when (modelTier) {
+            ModelTier.PAID_PRO -> catalog?.rankedForPro.orEmpty()
+            ModelTier.AUTO_FREE, ModelTier.CUSTOM -> catalog?.rankedForFree.orEmpty()
+        }
+        val combined = buildList {
+            if (modelTier == ModelTier.CUSTOM && customModel.isNotBlank()) {
+                add(customModel.trim())
+            }
+            addAll(rankedFromApi)
+            if (cachedBest.isNotBlank()) add(cachedBest.trim())
+            addAll(provider.suggestedModels)
+        }
+        return combined.filter { it.isNotBlank() }.distinct()
     }
 
     private data class ModelCandidate(
@@ -170,40 +448,19 @@ class MultiProviderAiClient {
         val model: String
     )
 
-    private fun buildCandidateQueue(
-        preferredProvider: AiProvider,
-        priorityOrder: List<AiProvider>,
-        allConfigs: Map<AiProvider, ProviderKeyState>
-    ): List<ModelCandidate> {
-        val queue = mutableListOf<ModelCandidate>()
-        val orderedProviders = (listOf(preferredProvider) + priorityOrder + AiProvider.entries)
-            .distinct()
-
-        for (provider in orderedProviders) {
-            val config = allConfigs[provider] ?: continue
-            if (!config.isConfigured) continue
-
-            val preferredModel = config.model.trim().ifBlank { provider.defaultModel }
-            val modelList = (listOf(preferredModel) + provider.suggestedModels)
-                .map { it.trim() }
-                .filter { it.isNotBlank() }
-                .distinct()
-
-            for (model in modelList) {
-                queue.add(ModelCandidate(provider, config.apiKey, model))
-            }
-        }
-        return queue
-    }
+    private data class CachedCatalog(
+        val catalog: LiveModelCatalog,
+        val fetchedAt: Long
+    )
 
     private fun shouldCooldownOnError(error: Throwable?, message: String): Boolean {
         if (error is InterruptedIOException) return true
         val lower = message.lowercase()
         val busyMarkers = listOf(
-            "429", "500", "502", "503", "504",
+            "429", "404", "500", "502", "503", "504",
             "rate limit", "quota", "overloaded", "busy", "timeout",
             "temporarily unavailable", "capacity", "resource_exhausted",
-            "try again", "model not found", "not found"
+            "try again", "no longer available", "deprecated", "not found", "unsupported"
         )
         return busyMarkers.any { lower.contains(it) }
     }
@@ -539,7 +796,11 @@ class MultiProviderAiClient {
 
     companion object {
         private const val COOLDOWN_DURATION_MS = 120_000L
+        private const val CATALOG_CACHE_TTL_MS = 6 * 60 * 60 * 1000L
+        private val VERSION_REGEX = Regex("""(\d+)(?:\.(\d+))?""")
+
         private val cooldownUntilMap = ConcurrentHashMap<String, Long>()
+        private val catalogCache = ConcurrentHashMap<String, CachedCatalog>()
 
         private fun key(provider: AiProvider, model: String) = "${provider.id}:$model"
 
@@ -562,6 +823,7 @@ class MultiProviderAiClient {
 
         fun clearAllCooldowns() {
             cooldownUntilMap.clear()
+            catalogCache.clear()
         }
 
         fun activeCooldownCount(): Int {
