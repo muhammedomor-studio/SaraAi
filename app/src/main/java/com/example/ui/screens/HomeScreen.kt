@@ -32,17 +32,23 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.RemoveRedEye
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.RemoveRedEye
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
@@ -87,17 +93,22 @@ fun HomeScreen(
     isActiveKeyConfigured: Boolean,
     voiceState: VoiceState,
     audioLevel: Float,
+    isSynthesizingVoice: Boolean,
     partialTranscript: String,
     statusHint: String?,
+    agentThought: String?,
     messages: List<ConversationMessage>,
     isFloatingRunning: Boolean,
     isVisionActive: Boolean,
     onOrbTapped: () -> Unit,
     onSendPrompt: (String) -> Unit,
+    onReplayMessage: (String) -> Unit,
+    onToggleLiveMode: () -> Unit,
     onToggleFloating: () -> Unit,
     onToggleVision: () -> Unit,
     onToggleWakeWord: () -> Unit,
     onOpenVault: () -> Unit,
+    onOpenSettings: () -> Unit,
     onToggleTheme: (Offset) -> Unit,
     onClearChat: () -> Unit,
     modifier: Modifier = Modifier
@@ -293,6 +304,42 @@ fun HomeScreen(
                             MaterialTheme.colorScheme.onBackground
                         }
                     )
+                    AnimatedVisibility(
+                        visible = isSynthesizingVoice || !agentThought.isNullOrBlank()
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.85f),
+                            modifier = Modifier.padding(top = 6.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                if (isSynthesizingVoice || voiceState == VoiceState.THINKING) {
+                                    CircularProgressIndicator(
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Filled.AutoAwesome,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.secondary,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (isSynthesizingVoice) strings.previewingVoice else agentThought.orEmpty(),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
                     AnimatedVisibility(visible = partialTranscript.isNotBlank() || !statusHint.isNullOrBlank()) {
                         Text(
                             text = partialTranscript.ifBlank { statusHint.orEmpty() },
@@ -342,15 +389,75 @@ fun HomeScreen(
                     )
                 }
                 Spacer(modifier = Modifier.height(8.dp))
-                AssistChip(
-                    onClick = onToggleWakeWord,
-                    label = {
-                        Text(
-                            if (preferences.wakeWordEnabled) strings.wakeWordChipOn else strings.wakeWordChipOff
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    item(key = "chip_live_mode") {
+                        FilterChip(
+                            selected = preferences.liveConversationMode,
+                            onClick = onToggleLiveMode,
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Filled.GraphicEq,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
+                            label = {
+                                Text(
+                                    text = if (preferences.liveConversationMode) strings.liveModeOn else strings.liveModeOff,
+                                    maxLines = 1
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                                selectedLeadingIconColor = MaterialTheme.colorScheme.onPrimary
+                            ),
+                            modifier = Modifier.testTag("home_live_mode_chip")
                         )
-                    },
-                    modifier = Modifier.testTag("home_wake_word_chip")
-                )
+                    }
+                    item(key = "chip_wake_word") {
+                        FilterChip(
+                            selected = preferences.wakeWordEnabled,
+                            onClick = onToggleWakeWord,
+                            label = {
+                                Text(
+                                    text = if (preferences.wakeWordEnabled) strings.wakeWordChipOn else strings.wakeWordChipOff,
+                                    maxLines = 1
+                                )
+                            },
+                            modifier = Modifier.testTag("home_wake_word_chip")
+                        )
+                    }
+                    item(key = "chip_api_voice") {
+                        AssistChip(
+                            onClick = onOpenSettings,
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Filled.VolumeUp,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
+                            label = {
+                                Text(
+                                    text = if (preferences.voiceProviderMode == com.example.data.VoiceProviderMode.DEVICE_TTS) {
+                                        strings.voiceEngineDevice
+                                    } else {
+                                        preferences.selectedVoiceName
+                                    },
+                                    maxLines = 1
+                                )
+                            },
+                            colors = AssistChipDefaults.assistChipColors(
+                                leadingIconContentColor = MaterialTheme.colorScheme.secondary
+                            ),
+                            modifier = Modifier.testTag("home_voice_chip")
+                        )
+                    }
+                }
             }
 
             // Conversation header
@@ -431,7 +538,12 @@ fun HomeScreen(
                 }
             } else {
                 items(messages, key = { it.id }) { message ->
-                    ConversationBubble(message = message, visionTag = strings.visionAttachedTag)
+                    ConversationBubble(
+                        message = message,
+                        visionTag = strings.visionAttachedTag,
+                        replayLabel = strings.replayVoice,
+                        onReplay = { onReplayMessage(message.text) }
+                    )
                 }
             }
         }
@@ -575,7 +687,12 @@ private fun LiveControlCard(
 }
 
 @Composable
-private fun ConversationBubble(message: ConversationMessage, visionTag: String) {
+private fun ConversationBubble(
+    message: ConversationMessage,
+    visionTag: String,
+    replayLabel: String,
+    onReplay: () -> Unit
+) {
     val isUser = message.role == "user"
     val isAction = message.role == "action"
 
@@ -624,22 +741,39 @@ private fun ConversationBubble(message: ConversationMessage, visionTag: String) 
                     MaterialTheme.colorScheme.surface
                 },
                 border = if (isUser) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                modifier = Modifier.widthIn(max = 310.dp)
+                modifier = Modifier.widthIn(max = 318.dp)
             ) {
-                Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                    if (!isUser && message.providerName.isNotBlank()) {
-                        Text(
-                            text = message.providerName,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        Spacer(modifier = Modifier.height(2.dp))
+                Column(modifier = Modifier.padding(start = 14.dp, end = if (isUser) 14.dp else 4.dp, top = 10.dp, bottom = 10.dp)) {
+                    if (!isUser) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = message.providerName.ifBlank { "Sara" },
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(onClick = onReplay) {
+                                Icon(
+                                    imageVector = Icons.Filled.VolumeUp,
+                                    contentDescription = replayLabel,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
                     }
                     Text(
                         text = message.text,
                         style = MaterialTheme.typography.bodyMedium,
-                        color = if (isUser) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
+                        color = if (isUser) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(end = if (isUser) 0.dp else 10.dp)
                     )
                     if (message.hasScreenAttached) {
                         Spacer(modifier = Modifier.height(4.dp))

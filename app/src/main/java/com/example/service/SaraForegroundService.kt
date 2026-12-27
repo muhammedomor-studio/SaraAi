@@ -38,6 +38,7 @@ import com.example.MainActivity
 import com.example.R
 import com.example.SaraApp
 import com.example.actions.DeviceActionExecutor
+import com.example.actions.DeviceContextProvider
 import com.example.actions.PermissionHelper
 import com.example.ai.MultiProviderAiClient
 import com.example.data.ActionType
@@ -653,6 +654,7 @@ class SaraForegroundService : Service() {
 
             val memories = repository.getMemoriesSnapshot()
             val history = repository.getRecentMessagesContext()
+            val deviceContext = DeviceContextProvider.buildLiveContext(this@SaraForegroundService)
             repository.appendMessage("user", query, hasScreenAttached = screenshotB64 != null || !screenText.isNullOrBlank())
 
             val result = aiClient.askWithFallback(
@@ -664,6 +666,7 @@ class SaraForegroundService : Service() {
                 memories = memories,
                 history = history,
                 imageBase64Jpeg = screenshotB64,
+                liveDeviceContext = deviceContext,
                 onModelsDiscovered = { provider, models, best ->
                     repository.keyVault.updateDiscoveredModels(provider, models, best)
                 },
@@ -680,28 +683,40 @@ class SaraForegroundService : Service() {
 
             result.onSuccess { outcome ->
                 val reply = outcome.reply
-                val providerBadge = if (outcome.usedFallback) {
-                    "${outcome.usedProvider.displayName} (${outcome.usedModel}) • Fallback"
-                } else {
-                    "${outcome.usedProvider.displayName} (${outcome.usedModel})"
+                val steps = reply.steps
+                val badgeParts = buildList {
+                    add("${outcome.usedProvider.displayName} (${outcome.usedModel})")
+                    if (outcome.usedFallback) add("Fallback")
+                    if (steps.size > 1) add("${steps.size} steps")
                 }
                 repository.appendMessage(
                     role = "assistant",
                     text = reply.spokenReply,
-                    providerName = providerBadge
+                    providerName = badgeParts.joinToString(" • ")
                 )
                 showMiniReply(reply.spokenReply)
                 if (prefs.autoSpeak) {
-                    voiceEngine.speak(reply.spokenReply, prefs.language, prefs.speechRate)
+                    voiceEngine.speak(
+                        text = reply.spokenReply,
+                        language = prefs.language,
+                        speechRate = prefs.speechRate,
+                        voiceMode = prefs.voiceProviderMode,
+                        voiceName = prefs.selectedVoiceName,
+                        stylePrompt = prefs.voiceStylePrompt,
+                        configs = allConfigs
+                    )
                 }
-                executeOverlayAction(
-                    reply.actionType,
-                    reply.target,
-                    reply.messageBody,
-                    reply.memoryTitle,
-                    reply.memoryCategory,
-                    prefs.confirmationMode == ConfirmationMode.DIRECT
-                )
+                val allowDirect = prefs.confirmationMode == ConfirmationMode.DIRECT
+                for (step in steps) {
+                    executeOverlayAction(
+                        step.actionType,
+                        step.target,
+                        step.messageBody,
+                        step.memoryTitle,
+                        step.memoryCategory,
+                        allowDirect
+                    )
+                }
             }.onFailure { err ->
                 showMiniReply(err.message ?: "Request failed.")
             }
@@ -783,6 +798,22 @@ class SaraForegroundService : Service() {
             ActionType.OPEN_APP -> {
                 val res = actionExecutor.openAppByName(target)
                 repository.logAction(action, res.detail, if (res.success) "executed" else "failed")
+            }
+            ActionType.SMS -> {
+                if (allowDirect) {
+                    val res = actionExecutor.sendSms(target, messageBody)
+                    repository.logAction(action, res.detail, if (res.success) "executed" else "failed")
+                } else {
+                    showMiniReply("Open Sara to confirm SMS to $target (Ask First is enabled).")
+                }
+            }
+            ActionType.NOTE_SHARE -> {
+                val res = actionExecutor.shareNote(target, messageBody)
+                repository.logAction(action, res.detail, if (res.success) "executed" else "failed")
+            }
+            ActionType.DELETE_MEMORY -> {
+                val removed = repository.deleteMemoryByQuery(target)
+                repository.logAction(action, removed ?: target, if (removed != null) "executed" else "failed")
             }
         }
     }

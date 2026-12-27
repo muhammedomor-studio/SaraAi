@@ -117,20 +117,84 @@ enum class ActionType(val id: String) {
     NONE("none"),
     CALL("call"),
     WHATSAPP("whatsapp"),
+    SMS("sms"),
     YOUTUBE("youtube"),
     SEARCH("search"),
     OPEN_URL("open_url"),
     SAVE_MEMORY("save_memory"),
+    DELETE_MEMORY("delete_memory"),
     SET_ALARM("set_alarm"),
     SET_TIMER("set_timer"),
     FLASHLIGHT("flashlight"),
     VOLUME("volume"),
     CALENDAR_EVENT("calendar_event"),
+    NOTE_SHARE("note_share"),
     OPEN_APP("open_app");
 
     companion object {
         fun fromId(id: String?): ActionType =
             entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: NONE
+    }
+}
+
+enum class VoiceProviderMode(val id: String) {
+    AUTO_API("auto_api"),
+    GEMINI_TTS("gemini_tts"),
+    OPENAI_TTS("openai_tts"),
+    DEVICE_TTS("device_tts");
+
+    companion object {
+        fun fromId(id: String?): VoiceProviderMode =
+            entries.firstOrNull { it.id == id } ?: AUTO_API
+    }
+}
+
+data class ApiVoiceOption(
+    val id: String,
+    val displayName: String,
+    val provider: VoiceProviderMode,
+    val toneEn: String,
+    val toneBn: String
+)
+
+object ApiVoiceCatalog {
+    val geminiVoices = listOf(
+        ApiVoiceOption("Aoede", "Aoede", VoiceProviderMode.GEMINI_TTS, "Warm & natural", "উষ্ণ ও স্বাভাবিক"),
+        ApiVoiceOption("Kore", "Kore", VoiceProviderMode.GEMINI_TTS, "Clear & bright", "পরিষ্কার ও উজ্জ্বল"),
+        ApiVoiceOption("Zephyr", "Zephyr", VoiceProviderMode.GEMINI_TTS, "Soft & airy", "নরম ও প্রাণবন্ত"),
+        ApiVoiceOption("Leda", "Leda", VoiceProviderMode.GEMINI_TTS, "Gentle & calm", "শান্ত ও মধুর"),
+        ApiVoiceOption("Puck", "Puck", VoiceProviderMode.GEMINI_TTS, "Upbeat & friendly", "বন্ধুসুলভ ও চঞ্চল"),
+        ApiVoiceOption("Charon", "Charon", VoiceProviderMode.GEMINI_TTS, "Deep & steady", "গভীর ও স্থির"),
+        ApiVoiceOption("Fenrir", "Fenrir", VoiceProviderMode.GEMINI_TTS, "Bold & confident", "দৃঢ় ও আত্মবিশ্বাসী"),
+        ApiVoiceOption("Orus", "Orus", VoiceProviderMode.GEMINI_TTS, "Crisp & executive", "স্মার্ট ও প্রফেশনাল"),
+        ApiVoiceOption("Callirrhoe", "Callirrhoe", VoiceProviderMode.GEMINI_TTS, "Smooth & relaxed", "মসৃণ ও আরামদায়ক"),
+        ApiVoiceOption("Sulafat", "Sulafat", VoiceProviderMode.GEMINI_TTS, "Expressive & warm", "আবেগপূর্ণ ও মিষ্টি"),
+        ApiVoiceOption("Despina", "Despina", VoiceProviderMode.GEMINI_TTS, "Melodic & soft", "সুরেলা ও কোমল"),
+        ApiVoiceOption("Erinome", "Erinome", VoiceProviderMode.GEMINI_TTS, "Articulate & crisp", "স্পষ্ট ও মার্জিত")
+    )
+
+    val openAiVoices = listOf(
+        ApiVoiceOption("nova", "Nova", VoiceProviderMode.OPENAI_TTS, "Smooth & bright", "মসৃণ ও উজ্জ্বল"),
+        ApiVoiceOption("coral", "Coral", VoiceProviderMode.OPENAI_TTS, "Warm & expressive", "উষ্ণ ও স্বাভাবিক"),
+        ApiVoiceOption("shimmer", "Shimmer", VoiceProviderMode.OPENAI_TTS, "Clear & gentle", "পরিষ্কার ও কোমল"),
+        ApiVoiceOption("sage", "Sage", VoiceProviderMode.OPENAI_TTS, "Calm & thoughtful", "শান্ত ও মার্জিত"),
+        ApiVoiceOption("alloy", "Alloy", VoiceProviderMode.OPENAI_TTS, "Balanced & crisp", "ব্যালেন্সড ও স্পষ্ট"),
+        ApiVoiceOption("ash", "Ash", VoiceProviderMode.OPENAI_TTS, "Grounded & warm", "গভীর ও উষ্ণ"),
+        ApiVoiceOption("echo", "Echo", VoiceProviderMode.OPENAI_TTS, "Steady & friendly", "স্থির ও বন্ধুসুলভ"),
+        ApiVoiceOption("onyx", "Onyx", VoiceProviderMode.OPENAI_TTS, "Deep & resonant", "গম্ভীর ও ভরাট"),
+        ApiVoiceOption("verse", "Verse", VoiceProviderMode.OPENAI_TTS, "Lively & natural", "প্রাণবন্ত ও স্বাভাবিক")
+    )
+
+    fun voicesFor(mode: VoiceProviderMode): List<ApiVoiceOption> = when (mode) {
+        VoiceProviderMode.OPENAI_TTS -> openAiVoices
+        VoiceProviderMode.GEMINI_TTS -> geminiVoices
+        VoiceProviderMode.AUTO_API -> geminiVoices
+        VoiceProviderMode.DEVICE_TTS -> emptyList()
+    }
+
+    fun defaultVoiceFor(mode: VoiceProviderMode): String = when (mode) {
+        VoiceProviderMode.OPENAI_TTS -> "nova"
+        else -> "Aoede"
     }
 }
 
@@ -149,7 +213,11 @@ data class UserPreferences(
     val wakeWordEnabled: Boolean = false,
     val screenVisionMode: ScreenVisionMode = ScreenVisionMode.AUTO,
     val floatingEnabled: Boolean = false,
-    val screenVisionEnabled: Boolean = false
+    val screenVisionEnabled: Boolean = false,
+    val liveConversationMode: Boolean = false,
+    val voiceProviderMode: VoiceProviderMode = VoiceProviderMode.AUTO_API,
+    val selectedVoiceName: String = "Aoede",
+    val voiceStylePrompt: String = ""
 )
 
 enum class ModelTier(val id: String) {
@@ -183,13 +251,23 @@ sealed interface ConnectionStatus {
     data class Error(val message: String) : ConnectionStatus
 }
 
+data class AgentActionStep(
+    val actionType: ActionType,
+    val target: String = "",
+    val messageBody: String = "",
+    val memoryTitle: String = "",
+    val memoryCategory: MemoryCategory = MemoryCategory.NOTE
+)
+
 data class ParsedAssistantReply(
     val spokenReply: String,
     val actionType: ActionType = ActionType.NONE,
     val target: String = "",
     val messageBody: String = "",
     val memoryTitle: String = "",
-    val memoryCategory: MemoryCategory = MemoryCategory.NOTE
+    val memoryCategory: MemoryCategory = MemoryCategory.NOTE,
+    val steps: List<AgentActionStep> = emptyList(),
+    val thought: String = ""
 )
 
 data class PendingActionConfirmation(

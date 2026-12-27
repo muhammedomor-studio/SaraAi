@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -12,26 +14,47 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import com.example.data.AiProvider
 import com.example.data.AppLanguage
+import com.example.data.ProviderKeyState
+import com.example.data.VoiceProviderMode
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import java.util.Locale
 import java.util.UUID
 
 class VoiceEngine(private val context: Context) {
 
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val apiSynthesizer = ApiVoiceSynthesizer(context.applicationContext)
+
     private var speechRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
-    private var pendingSpeech: Pair<String, AppLanguage>? = null
+    private var pendingDeviceSpeech: Triple<String, AppLanguage, (() -> Unit)?>? = null
     private var currentSpeechRate = 1.0f
+    private var activeSpeakJob: Job? = null
+    private var deviceDoneCallback: (() -> Unit)? = null
 
     private val _isListening = MutableStateFlow(false)
     val isListening: StateFlow<Boolean> = _isListening.asStateFlow()
 
     private val _isSpeaking = MutableStateFlow(false)
     val isSpeaking: StateFlow<Boolean> = _isSpeaking.asStateFlow()
+
+    private val _isSynthesizing = MutableStateFlow(false)
+    val isSynthesizing: StateFlow<Boolean> = _isSynthesizing.asStateFlow()
+
+    private val _lastVoiceLabel = MutableStateFlow("")
+    val lastVoiceLabel: StateFlow<String> = _lastVoiceLabel.asStateFlow()
 
     private val _partialTranscript = MutableStateFlow("")
     val partialTranscript: StateFlow<String> = _partialTranscript.asStateFlow()
@@ -50,17 +73,27 @@ class VoiceEngine(private val context: Context) {
                     }
 
                     override fun onDone(utteranceId: String?) {
-                        _isSpeaking.value = false
+                        mainHandler.post {
+                            _isSpeaking.value = false
+                            _audioLevel.value = 0f
+                            val cb = deviceDoneCallback
+                            deviceDoneCallback = null
+                            cb?.invoke()
+                        }
                     }
 
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
-                        _isSpeaking.value = false
+                        mainHandler.post {
+                            _isSpeaking.value = false
+                            _audioLevel.value = 0f
+                            deviceDoneCallback = null
+                        }
                     }
                 })
-                pendingSpeech?.let { (text, lang) ->
-                    pendingSpeech = null
-                    speak(text, lang, currentSpeechRate)
+                pendingDeviceSpeech?.let { (text, lang, onDone) ->
+                    pendingDeviceSpeech = null
+                    speakDeviceTts(text, lang, currentSpeechRate, onDone)
                 }
             }
         }
@@ -94,6 +127,7 @@ class VoiceEngine(private val context: Context) {
 
     fun startListening(
         language: AppLanguage,
+        fastTurnTaking: Boolean = false,
         onResult: (String) -> Unit,
         onError: (String) -> Unit
     ) {
@@ -123,7 +157,6 @@ class VoiceEngine(private val context: Context) {
             override fun onBeginningOfSpeech() {}
 
             override fun onRmsChanged(rmsdB: Float) {
-                // Normalize typical speech dB range [-2..12] into smooth 0f..1f energy
                 val normalized = ((rmsdB + 2f) / 14f).coerceIn(0f, 1f)
                 _audioLevel.value = normalized
             }
@@ -180,6 +213,11 @@ class VoiceEngine(private val context: Context) {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, language.localeTag)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            if (fastTurnTaking) {
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1150L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 850L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 450L)
+            }
         }
         _isListening.value = true
         recognizer.startListening(intent)
@@ -196,23 +234,98 @@ class VoiceEngine(private val context: Context) {
         _audioLevel.value = 0f
     }
 
-    fun speak(text: String, language: AppLanguage, speechRate: Float) {
-        if (text.isBlank()) return
-        currentSpeechRate = speechRate.coerceIn(0.6f, 1.6f)
-        if (!ttsReady) {
-            pendingSpeech = text to language
+    /**
+     * Speaks using real neural API voices (Gemini TTS / OpenAI TTS) when available,
+     * with automatic fallback to local Android TTS so Sara always responds smoothly.
+     */
+    fun speak(
+        text: String,
+        language: AppLanguage,
+        speechRate: Float,
+        voiceMode: VoiceProviderMode = VoiceProviderMode.DEVICE_TTS,
+        voiceName: String = "Aoede",
+        stylePrompt: String = "",
+        configs: Map<AiProvider, ProviderKeyState> = emptyMap(),
+        onApiFallback: ((String) -> Unit)? = null,
+        onComplete: (() -> Unit)? = null
+    ) {
+        if (text.isBlank()) {
+            onComplete?.invoke()
             return
         }
+        stopSpeaking()
+        currentSpeechRate = speechRate.coerceIn(0.7f, 1.5f)
+
+        val wantsApi = voiceMode != VoiceProviderMode.DEVICE_TTS &&
+            (configs[AiProvider.GEMINI]?.isConfigured == true || configs[AiProvider.OPENAI]?.isConfigured == true)
+
+        if (!wantsApi) {
+            _lastVoiceLabel.value = "Device"
+            speakDeviceTts(text, language, currentSpeechRate, onComplete)
+            return
+        }
+
+        activeSpeakJob = scope.launch {
+            val result = apiSynthesizer.synthesizeAndPlay(
+                text = text,
+                language = language,
+                voiceMode = voiceMode,
+                voiceName = voiceName,
+                stylePrompt = stylePrompt,
+                speechRate = currentSpeechRate,
+                configs = configs,
+                onSynthesizing = { synth -> _isSynthesizing.value = synth },
+                onPlayingStart = { _isSpeaking.value = true },
+                onAudioLevel = { lvl -> _audioLevel.value = lvl }
+            )
+            _isSynthesizing.value = false
+            _audioLevel.value = 0f
+
+            result.onSuccess { label ->
+                _isSpeaking.value = false
+                _lastVoiceLabel.value = label
+                onComplete?.invoke()
+            }.onFailure { err ->
+                if (err is ApiVoiceSynthesizer.CancellationMarker) {
+                    _isSpeaking.value = false
+                    return@launch
+                }
+                _isSpeaking.value = false
+                _lastVoiceLabel.value = "Device"
+                onApiFallback?.invoke(err.message ?: "API voice unavailable")
+                speakDeviceTts(text, language, currentSpeechRate, onComplete)
+            }
+        }
+    }
+
+    private fun speakDeviceTts(
+        text: String,
+        language: AppLanguage,
+        speechRate: Float,
+        onComplete: (() -> Unit)?
+    ) {
+        if (!ttsReady) {
+            pendingDeviceSpeech = Triple(text, language, onComplete)
+            return
+        }
+        deviceDoneCallback = onComplete
         val locale = if (language == AppLanguage.BENGALI) Locale.forLanguageTag("bn-BD") else Locale.US
         tts?.language = locale
-        tts?.setSpeechRate(currentSpeechRate)
+        tts?.setSpeechRate(speechRate)
         _isSpeaking.value = true
         tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, UUID.randomUUID().toString())
     }
 
     fun stopSpeaking() {
+        activeSpeakJob?.cancel()
+        activeSpeakJob = null
+        apiSynthesizer.stop()
+        deviceDoneCallback = null
+        pendingDeviceSpeech = null
         runCatching { tts?.stop() }
+        _isSynthesizing.value = false
         _isSpeaking.value = false
+        _audioLevel.value = 0f
     }
 
     fun release() {
@@ -220,5 +333,7 @@ class VoiceEngine(private val context: Context) {
         stopSpeaking()
         runCatching { tts?.shutdown() }
         tts = null
+        mainHandler.removeCallbacksAndMessages(null)
+        scope.cancel()
     }
 }

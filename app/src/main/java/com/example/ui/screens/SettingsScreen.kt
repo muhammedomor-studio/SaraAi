@@ -14,6 +14,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccessibilityNew
@@ -22,16 +24,21 @@ import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Contacts
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -52,14 +59,17 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.AiProvider
+import com.example.data.ApiVoiceCatalog
 import com.example.data.AppLanguage
 import com.example.data.AppStrings
 import com.example.data.ConfirmationMode
 import com.example.data.ScreenVisionMode
 import com.example.data.ThemeMode
 import com.example.data.UserPreferences
+import com.example.data.VoiceProviderMode
 import com.example.ui.PermissionsSnapshot
 
 @Composable
@@ -68,8 +78,14 @@ fun SettingsScreen(
     preferences: UserPreferences,
     permissions: PermissionsSnapshot,
     cooldownCount: Int,
+    isPreviewingVoice: Boolean,
     onSetLanguage: (AppLanguage) -> Unit,
     onSetThemeMode: (ThemeMode, Offset) -> Unit,
+    onSetLiveConversationMode: (Boolean) -> Unit,
+    onSetVoiceProviderMode: (VoiceProviderMode) -> Unit,
+    onSetSelectedVoiceName: (String) -> Unit,
+    onSetVoiceStylePrompt: (String) -> Unit,
+    onPreviewVoice: () -> Unit,
     onSetConfirmationMode: (ConfirmationMode) -> Unit,
     onSetConfirmCalls: (Boolean) -> Unit,
     onSetConfirmWhatsApp: (Boolean) -> Unit,
@@ -165,6 +181,189 @@ fun SettingsScreen(
                         ) {
                             Text(label)
                         }
+                    }
+                }
+            }
+        }
+
+        // API Neural Voice & Real-time Loop
+        item(key = "api_voice_card") {
+            SettingsCard(title = strings.sectionApiVoice) {
+                ToggleRow(
+                    label = strings.liveAutoListenLabel,
+                    checked = preferences.liveConversationMode,
+                    onCheckedChange = onSetLiveConversationMode
+                )
+                Text(
+                    text = strings.liveAutoListenDesc,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Spacer(modifier = Modifier.height(12.dp))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Spacer(modifier = Modifier.height(12.dp))
+
+                Text(
+                    text = strings.voiceEngineLabel,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                val voiceModes = listOf(
+                    VoiceProviderMode.AUTO_API to strings.voiceEngineAuto,
+                    VoiceProviderMode.GEMINI_TTS to strings.voiceEngineGemini,
+                    VoiceProviderMode.OPENAI_TTS to strings.voiceEngineOpenAi,
+                    VoiceProviderMode.DEVICE_TTS to strings.voiceEngineDevice
+                )
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    voiceModes.forEachIndexed { idx, (mode, label) ->
+                        SegmentedButton(
+                            shape = SegmentedButtonDefaults.itemShape(index = idx, count = voiceModes.size),
+                            selected = preferences.voiceProviderMode == mode,
+                            onClick = { onSetVoiceProviderMode(mode) },
+                            modifier = Modifier.testTag("settings_voice_mode_${mode.id}")
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                if (preferences.voiceProviderMode != VoiceProviderMode.DEVICE_TTS) {
+                    val voiceOptions = ApiVoiceCatalog.voicesFor(preferences.voiceProviderMode)
+                    val initialVoice = if (voiceOptions.any { it.id.equals(preferences.selectedVoiceName, ignoreCase = true) }) {
+                        preferences.selectedVoiceName
+                    } else {
+                        ApiVoiceCatalog.defaultVoiceFor(preferences.voiceProviderMode)
+                    }
+                    var customVoiceDraft by remember(preferences.voiceProviderMode) {
+                        mutableStateOf(initialVoice)
+                    }
+                    var styleDraft by remember {
+                        mutableStateOf(preferences.voiceStylePrompt)
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text(
+                        text = strings.voiceSelectLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(voiceOptions, key = { it.id }) { option ->
+                            val selected = preferences.selectedVoiceName.equals(option.id, ignoreCase = true)
+                            Surface(
+                                onClick = {
+                                    customVoiceDraft = option.id
+                                    onSetSelectedVoiceName(option.id)
+                                },
+                                shape = RoundedCornerShape(16.dp),
+                                color = if (selected) {
+                                    MaterialTheme.colorScheme.primaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                                },
+                                border = BorderStroke(
+                                    width = if (selected) 1.5.dp else 1.dp,
+                                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+                                ),
+                                modifier = Modifier.testTag("voice_option_${option.id}")
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(
+                                            imageVector = Icons.Filled.GraphicEq,
+                                            contentDescription = null,
+                                            tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = option.displayName,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    Text(
+                                        text = if (preferences.language == AppLanguage.BENGALI) option.toneBn else option.toneEn,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = customVoiceDraft,
+                        onValueChange = {
+                            customVoiceDraft = it
+                            if (it.isNotBlank()) onSetSelectedVoiceName(it)
+                        },
+                        label = { Text(strings.customVoiceLabel) },
+                        placeholder = { Text(strings.customVoiceHint, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_custom_voice_input")
+                    )
+
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = styleDraft,
+                        onValueChange = {
+                            styleDraft = it
+                            onSetVoiceStylePrompt(it)
+                        },
+                        label = { Text(strings.voiceStyleLabel) },
+                        placeholder = { Text(strings.voiceStyleHint, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_voice_style_input")
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+                Button(
+                    onClick = onPreviewVoice,
+                    enabled = !isPreviewingVoice,
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_preview_voice_button")
+                ) {
+                    if (isPreviewingVoice) {
+                        CircularProgressIndicator(
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(strings.previewingVoice, maxLines = 1)
+                    } else {
+                        Icon(
+                            imageVector = Icons.Filled.VolumeUp,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(strings.previewVoice, maxLines = 1)
                     }
                 }
             }

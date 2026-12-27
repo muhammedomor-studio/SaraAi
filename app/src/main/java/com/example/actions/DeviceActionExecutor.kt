@@ -300,4 +300,38 @@ class DeviceActionExecutor(private val context: Context) {
             ActionResult(false, it.message ?: "Unable to open $rawName")
         }
     }
+
+    fun sendSms(rawTarget: String, message: String): ActionResult {
+        val (displayName, phone) = resolveContactOrNumber(rawTarget)
+        val uri = if (!phone.isNullOrBlank()) Uri.parse("smsto:$phone") else Uri.parse("smsto:")
+        val intent = Intent(Intent.ACTION_SENDTO, uri).apply {
+            putExtra("sms_body", message.trim())
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching {
+            context.startActivity(intent)
+            ActionResult(true, "SMS -> $displayName")
+        }.getOrElse {
+            ActionResult(false, it.message ?: "Unable to open SMS app")
+        }
+    }
+
+    fun shareNote(title: String, body: String): ActionResult {
+        val content = listOf(title.trim(), body.trim()).filter { it.isNotBlank() }.joinToString("\n\n")
+        if (content.isBlank()) return ActionResult(false, "Nothing to share")
+        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, title.trim().ifBlank { "Sara Note" })
+            putExtra(Intent.EXTRA_TEXT, content)
+        }
+        val chooser = Intent.createChooser(sendIntent, title.ifBlank { "Share" }).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching {
+            context.startActivity(chooser)
+            ActionResult(true, "Shared: ${title.ifBlank { content.take(28) }}")
+        }.getOrElse {
+            ActionResult(false, it.message ?: "Unable to share note")
+        }
+    }
 }

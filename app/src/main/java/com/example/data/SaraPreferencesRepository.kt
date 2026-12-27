@@ -29,6 +29,10 @@ class SaraPreferencesRepository(private val context: Context) {
         val SCREEN_VISION_MODE = stringPreferencesKey("screen_vision_mode")
         val FLOATING_ENABLED = booleanPreferencesKey("floating_enabled")
         val SCREEN_VISION_ENABLED = booleanPreferencesKey("screen_vision_enabled")
+        val LIVE_CONVERSATION_MODE = booleanPreferencesKey("live_conversation_mode")
+        val VOICE_PROVIDER_MODE = stringPreferencesKey("voice_provider_mode")
+        val SELECTED_VOICE_NAME = stringPreferencesKey("selected_voice_name")
+        val VOICE_STYLE_PROMPT = stringPreferencesKey("voice_style_prompt")
     }
 
     val preferences: Flow<UserPreferences> = context.saraDataStore.data.map { prefs ->
@@ -47,7 +51,11 @@ class SaraPreferencesRepository(private val context: Context) {
             wakeWordEnabled = prefs[Keys.WAKE_WORD_ENABLED] ?: false,
             screenVisionMode = ScreenVisionMode.fromId(prefs[Keys.SCREEN_VISION_MODE]),
             floatingEnabled = prefs[Keys.FLOATING_ENABLED] ?: false,
-            screenVisionEnabled = prefs[Keys.SCREEN_VISION_ENABLED] ?: false
+            screenVisionEnabled = prefs[Keys.SCREEN_VISION_ENABLED] ?: false,
+            liveConversationMode = prefs[Keys.LIVE_CONVERSATION_MODE] ?: false,
+            voiceProviderMode = VoiceProviderMode.fromId(prefs[Keys.VOICE_PROVIDER_MODE]),
+            selectedVoiceName = prefs[Keys.SELECTED_VOICE_NAME] ?: "Aoede",
+            voiceStylePrompt = prefs[Keys.VOICE_STYLE_PROMPT].orEmpty()
         )
     }
 
@@ -109,5 +117,21 @@ class SaraPreferencesRepository(private val context: Context) {
 
     suspend fun setScreenVisionEnabled(enabled: Boolean) {
         context.saraDataStore.edit { it[Keys.SCREEN_VISION_ENABLED] = enabled }
+    }
+
+    suspend fun setLiveConversationMode(enabled: Boolean) {
+        context.saraDataStore.edit { it[Keys.LIVE_CONVERSATION_MODE] = enabled }
+    }
+
+    suspend fun setVoiceProviderMode(mode: VoiceProviderMode) {
+        context.saraDataStore.edit { it[Keys.VOICE_PROVIDER_MODE] = mode.id }
+    }
+
+    suspend fun setSelectedVoiceName(voiceName: String) {
+        context.saraDataStore.edit { it[Keys.SELECTED_VOICE_NAME] = voiceName.trim().ifBlank { "Aoede" } }
+    }
+
+    suspend fun setVoiceStylePrompt(style: String) {
+        context.saraDataStore.edit { it[Keys.VOICE_STYLE_PROMPT] = style.trim() }
     }
 }

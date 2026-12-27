@@ -47,6 +47,17 @@ class SaraRepository(
 
     suspend fun deleteMemory(id: Long) = memoryDao.deleteById(id)
 
+    suspend fun deleteMemoryByQuery(query: String): String? {
+        val needle = query.trim().lowercase()
+        if (needle.isBlank()) return null
+        val all = memoryDao.getAllSnapshot()
+        val match = all.firstOrNull {
+            it.title.lowercase().contains(needle) || it.content.lowercase().contains(needle)
+        } ?: return null
+        memoryDao.deleteById(match.id)
+        return match.title
+    }
+
     suspend fun exportMemoriesAsJson(): String {
         val all = memoryDao.getAllSnapshot()
         val array = JSONArray()

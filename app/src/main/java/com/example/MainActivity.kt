@@ -106,8 +106,11 @@ private fun SaraAppRoot(viewModel: SaraViewModel) {
     val voiceState by viewModel.voiceState.collectAsStateWithLifecycle()
     val partialTranscript by viewModel.partialTranscript.collectAsStateWithLifecycle()
     val audioLevel by viewModel.audioLevel.collectAsStateWithLifecycle()
+    val isSynthesizingVoice by viewModel.isSynthesizingVoice.collectAsStateWithLifecycle()
     val cooldownCount by viewModel.cooldownCount.collectAsStateWithLifecycle()
     val statusHint by viewModel.statusHint.collectAsStateWithLifecycle()
+    val agentThought by viewModel.agentThought.collectAsStateWithLifecycle()
+    val isPreviewingVoice by viewModel.isPreviewingVoice.collectAsStateWithLifecycle()
     val pendingConfirmation by viewModel.pendingConfirmation.collectAsStateWithLifecycle()
     val permissions by viewModel.permissions.collectAsStateWithLifecycle()
     val isFloatingRunning by viewModel.isFloatingRunning.collectAsStateWithLifecycle()
@@ -263,8 +266,10 @@ private fun SaraAppRoot(viewModel: SaraViewModel) {
                                     isActiveKeyConfigured = hasAnyConfiguredKey,
                                     voiceState = voiceState,
                                     audioLevel = audioLevel,
+                                    isSynthesizingVoice = isSynthesizingVoice,
                                     partialTranscript = partialTranscript,
                                     statusHint = statusHint,
+                                    agentThought = agentThought,
                                     messages = messages,
                                     isFloatingRunning = isFloatingRunning,
                                     isVisionActive = isVisionActive,
@@ -275,7 +280,14 @@ private fun SaraAppRoot(viewModel: SaraViewModel) {
                                             micLauncher.launch(Manifest.permission.RECORD_AUDIO)
                                         }
                                     },
-                                    onSendPrompt = viewModel::sendPrompt,
+                                    onSendPrompt = { text -> viewModel.sendPrompt(text, fromVoice = false) },
+                                    onReplayMessage = viewModel::replayMessage,
+                                    onToggleLiveMode = {
+                                        if (!preferences.liveConversationMode && !PermissionHelper.hasMicPermission(context)) {
+                                            micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                        }
+                                        viewModel.toggleLiveConversationMode()
+                                    },
                                     onToggleFloating = viewModel::toggleFloatingCapsule,
                                     onToggleVision = viewModel::toggleScreenVision,
                                     onToggleWakeWord = {
@@ -285,6 +297,7 @@ private fun SaraAppRoot(viewModel: SaraViewModel) {
                                         viewModel.setWakeWordEnabled(!preferences.wakeWordEnabled)
                                     },
                                     onOpenVault = { viewModel.selectTab(AppTab.VAULT) },
+                                    onOpenSettings = { viewModel.selectTab(AppTab.SETTINGS) },
                                     onToggleTheme = { origin ->
                                         val next = if (preferences.themeMode == ThemeMode.DARK) {
                                             ThemeMode.LIGHT
@@ -322,8 +335,19 @@ private fun SaraAppRoot(viewModel: SaraViewModel) {
                                     preferences = preferences,
                                     permissions = permissions,
                                     cooldownCount = cooldownCount,
+                                    isPreviewingVoice = isPreviewingVoice,
                                     onSetLanguage = viewModel::setLanguage,
                                     onSetThemeMode = switchThemeWithReveal,
+                                    onSetLiveConversationMode = { enabled ->
+                                        if (enabled && !PermissionHelper.hasMicPermission(context)) {
+                                            micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                        }
+                                        viewModel.setLiveConversationMode(enabled)
+                                    },
+                                    onSetVoiceProviderMode = viewModel::setVoiceProviderMode,
+                                    onSetSelectedVoiceName = viewModel::setSelectedVoiceName,
+                                    onSetVoiceStylePrompt = viewModel::setVoiceStylePrompt,
+                                    onPreviewVoice = viewModel::previewSelectedVoice,
                                     onSetConfirmationMode = viewModel::setConfirmationMode,
                                     onSetConfirmCalls = viewModel::setConfirmCalls,
                                     onSetConfirmWhatsApp = viewModel::setConfirmWhatsApp,

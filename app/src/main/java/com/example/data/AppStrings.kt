@@ -149,7 +149,30 @@ data class AppStrings(
     val actionFailedPrefix: String,
     val memorySavedConfirm: String,
     val stopFloating: String,
-    val overlayPermissionNeeded: String
+    val overlayPermissionNeeded: String,
+    // Live mode, API Neural Voices & Agentic UI
+    val liveModeOn: String,
+    val liveModeOff: String,
+    val liveModeHint: String,
+    val sectionApiVoice: String,
+    val voiceEngineLabel: String,
+    val voiceEngineAuto: String,
+    val voiceEngineGemini: String,
+    val voiceEngineOpenAi: String,
+    val voiceEngineDevice: String,
+    val voiceSelectLabel: String,
+    val customVoiceLabel: String,
+    val customVoiceHint: String,
+    val voiceStyleLabel: String,
+    val voiceStyleHint: String,
+    val previewVoice: String,
+    val previewingVoice: String,
+    val liveAutoListenLabel: String,
+    val liveAutoListenDesc: String,
+    val replayVoice: String,
+    val agentPlanningLabel: String,
+    val agentStepsDonePrefix: String,
+    val voiceFallbackToast: String
 )
 
 object StringsProvider {
@@ -296,7 +319,29 @@ object StringsProvider {
         actionFailedPrefix = "Could not complete:",
         memorySavedConfirm = "Saved to local memory:",
         stopFloating = "Capsule stopped",
-        overlayPermissionNeeded = "Enable Display Over Apps first to show the floating top capsule."
+        overlayPermissionNeeded = "Enable Display Over Apps first to show the floating top capsule.",
+        liveModeOn = "Live On",
+        liveModeOff = "Live Mode",
+        liveModeHint = "Hands-free real-time loop: Sara listens again automatically after replying.",
+        sectionApiVoice = "API Neural Voice",
+        voiceEngineLabel = "Voice engine",
+        voiceEngineAuto = "Auto API",
+        voiceEngineGemini = "Gemini",
+        voiceEngineOpenAi = "OpenAI",
+        voiceEngineDevice = "Device",
+        voiceSelectLabel = "Choose natural API voice",
+        customVoiceLabel = "Custom voice name (optional)",
+        customVoiceHint = "e.g. Aoede, Kore, nova, coral",
+        voiceStyleLabel = "Voice tone & style (optional)",
+        voiceStyleHint = "e.g. Warm, calm, natural friend",
+        previewVoice = "Preview voice",
+        previewingVoice = "Synthesizing...",
+        liveAutoListenLabel = "Real-time hands-free loop",
+        liveAutoListenDesc = "Automatically re-open the mic right after Sara finishes speaking",
+        replayVoice = "Replay with API voice",
+        agentPlanningLabel = "Agent executing",
+        agentStepsDonePrefix = "Completed steps:",
+        voiceFallbackToast = "API voice unavailable — using device voice"
     )
 
     private val bn = AppStrings(
@@ -442,7 +487,29 @@ object StringsProvider {
         actionFailedPrefix = "করা যায়নি:",
         memorySavedConfirm = "লোকাল মেমোরিতে সেভ হয়েছে:",
         stopFloating = "ক্যাপসুল বন্ধ হয়েছে",
-        overlayPermissionNeeded = "উপরের ফ্লোটিং ক্যাপসুল দেখাতে আগে \"অন্য অ্যাপের উপরে দেখানো\" চালু করুন।"
+        overlayPermissionNeeded = "উপরের ফ্লোটিং ক্যাপসুল দেখাতে আগে \"অন্য অ্যাপের উপরে দেখানো\" চালু করুন।",
+        liveModeOn = "লাইভ চালু",
+        liveModeOff = "লাইভ মোড",
+        liveModeHint = "রিয়েল-টাইম হ্যান্ডস-ফ্রি কথোপকথন: উত্তর শেষেই Sara আবার শুনতে শুরু করবে।",
+        sectionApiVoice = "API ন্যাচারাল ভয়েস",
+        voiceEngineLabel = "ভয়েস ইঞ্জিন",
+        voiceEngineAuto = "অটো API",
+        voiceEngineGemini = "Gemini",
+        voiceEngineOpenAi = "OpenAI",
+        voiceEngineDevice = "ডিভাইস",
+        voiceSelectLabel = "পছন্দের API ভয়েস বেছে নিন",
+        customVoiceLabel = "কাস্টম ভয়েস নাম (ঐচ্ছিক)",
+        customVoiceHint = "যেমন: Aoede, Kore, nova, coral",
+        voiceStyleLabel = "কথার ধরন ও টোন (ঐচ্ছিক)",
+        voiceStyleHint = "যেমন: শান্ত, আন্তরিক ও স্বাভাবিক",
+        previewVoice = "ভয়েস শুনুন",
+        previewingVoice = "তৈরি হচ্ছে...",
+        liveAutoListenLabel = "রিয়েল-টাইম হ্যান্ডস-ফ্রি লুপ",
+        liveAutoListenDesc = "কথা বলা শেষেই Sara স্বয়ংক্রিয়ভাবে আবার মাইক চালু করবে",
+        replayVoice = "API ভয়েসে আবার শুনুন",
+        agentPlanningLabel = "এজেন্ট কাজ করছে",
+        agentStepsDonePrefix = "সম্পন্ন ধাপ:",
+        voiceFallbackToast = "API ভয়েস পাওয়া যায়নি — ডিভাইস ভয়েস ব্যবহৃত হচ্ছে"
     )
 
     fun forLanguage(language: AppLanguage): AppStrings =

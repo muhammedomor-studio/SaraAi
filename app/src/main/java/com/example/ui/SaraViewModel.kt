@@ -8,10 +8,13 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.SaraApp
 import com.example.actions.DeviceActionExecutor
+import com.example.actions.DeviceContextProvider
 import com.example.actions.PermissionHelper
 import com.example.ai.MultiProviderAiClient
 import com.example.data.ActionType
+import com.example.data.AgentActionStep
 import com.example.data.AiProvider
+import com.example.data.ApiVoiceCatalog
 import com.example.data.AppLanguage
 import com.example.data.AppTab
 import com.example.data.ConfirmationMode
@@ -24,6 +27,7 @@ import com.example.data.ScreenVisionMode
 import com.example.data.StringsProvider
 import com.example.data.ThemeMode
 import com.example.data.UserPreferences
+import com.example.data.VoiceProviderMode
 import com.example.data.VoiceState
 import com.example.data.db.ActionLog
 import com.example.data.db.ConversationMessage
@@ -32,6 +36,7 @@ import com.example.service.SaraForegroundService
 import com.example.service.ScreenCaptureConsentActivity
 import com.example.voice.VoiceEngine
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -78,6 +83,8 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
     val isVisionActive: StateFlow<Boolean> = SaraForegroundService.isVisionActive
     val partialTranscript: StateFlow<String> = voiceEngine.partialTranscript
     val audioLevel: StateFlow<Float> = voiceEngine.audioLevel
+    val isSynthesizingVoice: StateFlow<Boolean> = voiceEngine.isSynthesizing
+    val lastVoiceLabel: StateFlow<String> = voiceEngine.lastVoiceLabel
 
     private val _selectedTab = MutableStateFlow(AppTab.HOME)
     val selectedTab: StateFlow<AppTab> = _selectedTab.asStateFlow()
@@ -87,6 +94,12 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _statusHint = MutableStateFlow<String?>(null)
     val statusHint: StateFlow<String?> = _statusHint.asStateFlow()
+
+    private val _agentThought = MutableStateFlow<String?>(null)
+    val agentThought: StateFlow<String?> = _agentThought.asStateFlow()
+
+    private val _isPreviewingVoice = MutableStateFlow(false)
+    val isPreviewingVoice: StateFlow<Boolean> = _isPreviewingVoice.asStateFlow()
 
     private val _pendingConfirmation = MutableStateFlow<PendingActionConfirmation?>(null)
     val pendingConfirmation: StateFlow<PendingActionConfirmation?> = _pendingConfirmation.asStateFlow()
@@ -99,6 +112,8 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _toastEvent = MutableSharedFlow<String>(extraBufferCapacity = 6)
     val toastEvent: SharedFlow<String> = _toastEvent.asSharedFlow()
+
+    private var liveLoopPausedByUser = false
 
     init {
         refreshPermissions()
@@ -196,6 +211,85 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
             repository.preferencesRepo.setWakeWordEnabled(enabled)
             notifyServiceRefreshWakeWord()
         }
+    }
+
+    fun setLiveConversationMode(enabled: Boolean) {
+        liveLoopPausedByUser = !enabled
+        viewModelScope.launch { repository.preferencesRepo.setLiveConversationMode(enabled) }
+        if (!enabled && _voiceState.value == VoiceState.LISTENING) {
+            voiceEngine.stopListening()
+        }
+    }
+
+    fun toggleLiveConversationMode() {
+        val next = !preferences.value.liveConversationMode
+        setLiveConversationMode(next)
+        if (next && PermissionHelper.hasMicPermission(app) && _voiceState.value == VoiceState.IDLE) {
+            startVoiceListening(fastTurnTaking = true)
+        }
+    }
+
+    fun setVoiceProviderMode(mode: VoiceProviderMode) {
+        viewModelScope.launch {
+            repository.preferencesRepo.setVoiceProviderMode(mode)
+            val currentVoice = preferences.value.selectedVoiceName
+            val matchingList = ApiVoiceCatalog.voicesFor(mode)
+            if (matchingList.isNotEmpty() && matchingList.none { it.id.equals(currentVoice, ignoreCase = true) }) {
+                repository.preferencesRepo.setSelectedVoiceName(ApiVoiceCatalog.defaultVoiceFor(mode))
+            }
+        }
+    }
+
+    fun setSelectedVoiceName(voiceName: String) {
+        viewModelScope.launch { repository.preferencesRepo.setSelectedVoiceName(voiceName) }
+    }
+
+    fun setVoiceStylePrompt(style: String) {
+        viewModelScope.launch { repository.preferencesRepo.setVoiceStylePrompt(style) }
+    }
+
+    fun previewSelectedVoice() {
+        val prefs = preferences.value
+        val strings = StringsProvider.forLanguage(prefs.language)
+        val sample = if (prefs.language == AppLanguage.BENGALI) {
+            "হ্যালো! আমি সারা, আপনার পার্সোনাল এআই অ্যাসিস্ট্যান্ট। বলুন, আজ আপনাকে কীভাবে সাহায্য করতে পারি?"
+        } else {
+            "Hi! I am Sara, your personal AI assistant. Tell me what you need and I will handle it right away."
+        }
+        _isPreviewingVoice.value = true
+        voiceEngine.speak(
+            text = sample,
+            language = prefs.language,
+            speechRate = prefs.speechRate,
+            voiceMode = prefs.voiceProviderMode,
+            voiceName = prefs.selectedVoiceName,
+            stylePrompt = prefs.voiceStylePrompt,
+            configs = repository.providerConfigs.value,
+            onApiFallback = { _toastEvent.tryEmit(strings.voiceFallbackToast) },
+            onComplete = { _isPreviewingVoice.value = false }
+        )
+        // Ensure spinner never lingers if device TTS handles it
+        viewModelScope.launch {
+            delay(1800L)
+            if (!voiceEngine.isSynthesizing.value) {
+                _isPreviewingVoice.value = false
+            }
+        }
+    }
+
+    fun replayMessage(text: String) {
+        val prefs = preferences.value
+        val strings = StringsProvider.forLanguage(prefs.language)
+        voiceEngine.speak(
+            text = text,
+            language = prefs.language,
+            speechRate = prefs.speechRate,
+            voiceMode = prefs.voiceProviderMode,
+            voiceName = prefs.selectedVoiceName,
+            stylePrompt = prefs.voiceStylePrompt,
+            configs = repository.providerConfigs.value,
+            onApiFallback = { _toastEvent.tryEmit(strings.voiceFallbackToast) }
+        )
     }
 
     fun moveFallbackPriority(provider: AiProvider, delta: Int) {
@@ -440,35 +534,78 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
         val prefs = preferences.value
         when (_voiceState.value) {
             VoiceState.LISTENING -> {
+                liveLoopPausedByUser = true
                 voiceEngine.pulseHaptic(prefs.hapticFeedback)
                 voiceEngine.stopListening()
             }
             VoiceState.SPEAKING -> {
                 voiceEngine.pulseHaptic(prefs.hapticFeedback)
                 voiceEngine.stopSpeaking()
+                if (prefs.liveConversationMode) {
+                    // Instant barge-in!
+                    liveLoopPausedByUser = false
+                    startVoiceListening(fastTurnTaking = true)
+                }
             }
-            VoiceState.THINKING -> Unit
+            VoiceState.THINKING -> {
+                voiceEngine.pulseHaptic(prefs.hapticFeedback)
+                voiceEngine.stopSpeaking()
+            }
             VoiceState.IDLE, VoiceState.ERROR -> {
+                liveLoopPausedByUser = false
                 voiceEngine.pulseHaptic(prefs.hapticFeedback, strong = true)
-                _statusHint.value = null
-                voiceEngine.startListening(
-                    language = prefs.language,
-                    onResult = { spoken -> sendPrompt(spoken) },
-                    onError = { err ->
-                        _statusHint.value = err
-                        _voiceState.value = VoiceState.ERROR
-                    }
-                )
+                startVoiceListening(fastTurnTaking = prefs.liveConversationMode)
             }
         }
     }
 
-    fun sendPrompt(rawText: String) {
+    private fun startVoiceListening(fastTurnTaking: Boolean) {
+        val prefs = preferences.value
+        _statusHint.value = null
+        voiceEngine.startListening(
+            language = prefs.language,
+            fastTurnTaking = fastTurnTaking,
+            onResult = { spoken -> sendPrompt(spoken, fromVoice = true) },
+            onError = { err ->
+                _statusHint.value = err
+                _voiceState.value = VoiceState.ERROR
+            }
+        )
+    }
+
+    fun sendPrompt(rawText: String, fromVoice: Boolean = false) {
         val query = rawText.trim()
         if (query.isBlank()) return
 
         val prefs = preferences.value
         val strings = StringsProvider.forLanguage(prefs.language)
+
+        // Allow natural voice exit from Live Mode
+        val lowerQuery = query.lowercase()
+        val isStopPhrase = lowerQuery in listOf(
+            "stop listening", "exit live mode", "stop live mode", "goodbye sara", "bye sara",
+            "থামো", "বন্ধ করো", "লাইভ বন্ধ করো", "চুপ করো"
+        )
+        if (isStopPhrase && prefs.liveConversationMode) {
+            setLiveConversationMode(false)
+            val bye = if (prefs.language == AppLanguage.BENGALI) "ঠিক আছে, আমি থামছি। দরকার হলে ডাকবেন!" else "Okay, stopping live mode. Call me anytime."
+            viewModelScope.launch {
+                repository.appendMessage("user", query)
+                repository.appendMessage("assistant", bye, providerName = "Sara")
+            }
+            if (prefs.autoSpeak) {
+                voiceEngine.speak(
+                    text = bye,
+                    language = prefs.language,
+                    speechRate = prefs.speechRate,
+                    voiceMode = prefs.voiceProviderMode,
+                    voiceName = prefs.selectedVoiceName,
+                    stylePrompt = prefs.voiceStylePrompt,
+                    configs = repository.providerConfigs.value
+                )
+            }
+            return
+        }
 
         viewModelScope.launch {
             repository.appendMessage("user", query)
@@ -486,10 +623,12 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             _voiceState.value = VoiceState.THINKING
+            _agentThought.value = strings.agentPlanningLabel
             _statusHint.value = null
 
             val memoriesSnapshot = repository.getMemoriesSnapshot()
             val historySnapshot = repository.getRecentMessagesContext()
+            val deviceContext = DeviceContextProvider.buildLiveContext(app)
 
             val result = aiClient.askWithFallback(
                 preferredProvider = prefs.activeProvider,
@@ -499,6 +638,7 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
                 userPrompt = query,
                 memories = memoriesSnapshot,
                 history = historySnapshot,
+                liveDeviceContext = deviceContext,
                 onModelsDiscovered = { provider, models, best ->
                     repository.keyVault.updateDiscoveredModels(provider, models, best)
                 },
@@ -514,15 +654,18 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
 
             result.onSuccess { outcome ->
                 val reply = outcome.reply
-                val providerBadge = if (outcome.usedFallback) {
-                    "${outcome.usedProvider.displayName} (${outcome.usedModel}) • Fallback"
-                } else {
-                    "${outcome.usedProvider.displayName} (${outcome.usedModel})"
+                val steps = reply.steps
+                _agentThought.value = reply.thought.ifBlank { null }
+
+                val badgeParts = buildList {
+                    add("${outcome.usedProvider.displayName} (${outcome.usedModel})")
+                    if (outcome.usedFallback) add("Fallback")
+                    if (steps.size > 1) add("${steps.size} steps")
                 }
                 repository.appendMessage(
                     role = "assistant",
                     text = reply.spokenReply,
-                    providerName = providerBadge
+                    providerName = badgeParts.joinToString(" • ")
                 )
                 _statusHint.value = if (outcome.usedFallback) {
                     if (prefs.language == AppLanguage.BENGALI) {
@@ -532,26 +675,86 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 } else null
 
+                val launchesExternal = executeAgentPlan(steps, reply.spokenReply)
+                if (steps.isNotEmpty()) {
+                    _agentThought.value = "${strings.agentStepsDonePrefix} ${steps.size}"
+                }
+
+                val shouldAutoListenAgain = fromVoice &&
+                    prefs.liveConversationMode &&
+                    !liveLoopPausedByUser &&
+                    !launchesExternal &&
+                    _pendingConfirmation.value == null
+
                 if (prefs.autoSpeak) {
-                    voiceEngine.speak(reply.spokenReply, prefs.language, prefs.speechRate)
+                    voiceEngine.speak(
+                        text = reply.spokenReply,
+                        language = prefs.language,
+                        speechRate = prefs.speechRate,
+                        voiceMode = prefs.voiceProviderMode,
+                        voiceName = prefs.selectedVoiceName,
+                        stylePrompt = prefs.voiceStylePrompt,
+                        configs = repository.providerConfigs.value,
+                        onApiFallback = { _toastEvent.tryEmit(strings.voiceFallbackToast) },
+                        onComplete = {
+                            if (shouldAutoListenAgain && PermissionHelper.hasMicPermission(app)) {
+                                viewModelScope.launch {
+                                    delay(350L)
+                                    if (!liveLoopPausedByUser && preferences.value.liveConversationMode &&
+                                        _voiceState.value == VoiceState.IDLE
+                                    ) {
+                                        startVoiceListening(fastTurnTaking = true)
+                                    }
+                                }
+                            }
+                        }
+                    )
                 } else {
                     _voiceState.value = VoiceState.IDLE
+                    if (shouldAutoListenAgain && PermissionHelper.hasMicPermission(app)) {
+                        delay(350L)
+                        startVoiceListening(fastTurnTaking = true)
+                    }
                 }
-                handleAssistantAction(
-                    reply.actionType,
-                    reply.target,
-                    reply.messageBody,
-                    reply.memoryTitle,
-                    reply.memoryCategory,
-                    reply.spokenReply
-                )
+                delay(2400L)
+                _agentThought.value = null
             }.onFailure { err ->
                 val message = err.message ?: strings.stateError
                 repository.appendMessage("assistant", message, providerName = prefs.activeProvider.displayName)
                 _statusHint.value = message
+                _agentThought.value = null
                 _voiceState.value = VoiceState.ERROR
             }
         }
+    }
+
+    /**
+     * Executes multi-step agentic action plans sequentially. Returns true if an external
+     * app activity was opened (so Live Mode won't prematurely hijack the mic over it).
+     */
+    private suspend fun executeAgentPlan(
+        steps: List<AgentActionStep>,
+        spokenIntro: String
+    ): Boolean {
+        var openedExternal = false
+        for (step in steps) {
+            if (step.actionType == ActionType.NONE) continue
+            val isExternal = step.actionType in listOf(
+                ActionType.CALL, ActionType.WHATSAPP, ActionType.SMS,
+                ActionType.YOUTUBE, ActionType.SEARCH, ActionType.OPEN_URL,
+                ActionType.OPEN_APP, ActionType.CALENDAR_EVENT, ActionType.NOTE_SHARE
+            )
+            if (isExternal) openedExternal = true
+            handleAssistantAction(
+                actionType = step.actionType,
+                target = step.target,
+                messageBody = step.messageBody,
+                memoryTitle = step.memoryTitle,
+                category = step.memoryCategory,
+                spokenIntro = spokenIntro
+            )
+        }
+        return openedExternal
     }
 
     private suspend fun handleAssistantAction(
@@ -575,6 +778,11 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
                     _toastEvent.tryEmit("${strings.memorySavedConfirm} $title")
                 }
             }
+            ActionType.DELETE_MEMORY -> {
+                val removed = repository.deleteMemoryByQuery(target)
+                val label = removed ?: target
+                repository.logAction(actionType, label, if (removed != null) "executed" else "failed")
+            }
             ActionType.CALL -> {
                 val shouldConfirm = prefs.confirmationMode == ConfirmationMode.ASK_FIRST && prefs.confirmCalls
                 val (displayName, phone) = actionExecutor.resolveContactOrNumber(target)
@@ -590,19 +798,19 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
                     executeConfirmedAction(ActionType.CALL, target, "")
                 }
             }
-            ActionType.WHATSAPP -> {
+            ActionType.WHATSAPP, ActionType.SMS -> {
                 val shouldConfirm = prefs.confirmationMode == ConfirmationMode.ASK_FIRST && prefs.confirmWhatsApp
                 val (displayName, _) = actionExecutor.resolveContactOrNumber(target)
                 if (shouldConfirm) {
                     _pendingConfirmation.value = PendingActionConfirmation(
-                        actionType = ActionType.WHATSAPP,
+                        actionType = actionType,
                         targetDisplay = displayName,
                         rawTarget = target,
                         messageBody = messageBody,
                         spokenIntro = spokenIntro
                     )
                 } else {
-                    executeConfirmedAction(ActionType.WHATSAPP, target, messageBody)
+                    executeConfirmedAction(actionType, target, messageBody)
                 }
             }
             ActionType.YOUTUBE, ActionType.SEARCH, ActionType.OPEN_URL, ActionType.OPEN_APP -> {
@@ -619,7 +827,7 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             ActionType.SET_ALARM, ActionType.SET_TIMER, ActionType.FLASHLIGHT,
-            ActionType.VOLUME, ActionType.CALENDAR_EVENT -> {
+            ActionType.VOLUME, ActionType.CALENDAR_EVENT, ActionType.NOTE_SHARE -> {
                 executeConfirmedAction(actionType, target, messageBody)
             }
         }
@@ -651,6 +859,7 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
         val result = when (actionType) {
             ActionType.CALL -> actionExecutor.placeCall(target)
             ActionType.WHATSAPP -> actionExecutor.sendWhatsApp(target, messageBody)
+            ActionType.SMS -> actionExecutor.sendSms(target, messageBody)
             ActionType.YOUTUBE -> actionExecutor.playYouTube(target)
             ActionType.SEARCH -> actionExecutor.searchBrowser(target)
             ActionType.OPEN_URL -> actionExecutor.openUrl(target)
@@ -659,6 +868,7 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
             ActionType.FLASHLIGHT -> actionExecutor.setFlashlight(target)
             ActionType.VOLUME -> actionExecutor.adjustVolume(target)
             ActionType.CALENDAR_EVENT -> actionExecutor.createCalendarEvent(target, messageBody)
+            ActionType.NOTE_SHARE -> actionExecutor.shareNote(target, messageBody)
             ActionType.OPEN_APP -> actionExecutor.openAppByName(target)
             else -> return
         }

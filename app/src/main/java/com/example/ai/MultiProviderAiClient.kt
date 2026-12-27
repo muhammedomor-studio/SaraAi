@@ -1,6 +1,7 @@
 package com.example.ai
 
 import com.example.data.ActionType
+import com.example.data.AgentActionStep
 import com.example.data.AiProvider
 import com.example.data.AppLanguage
 import com.example.data.MemoryCategory
@@ -38,9 +39,9 @@ data class LiveModelCatalog(
 class MultiProviderAiClient {
 
     private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(35, TimeUnit.SECONDS)
-        .writeTimeout(25, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
         .build()
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
@@ -330,6 +331,7 @@ class MultiProviderAiClient {
         memories: List<MemoryEntry>,
         history: List<ConversationMessage>,
         imageBase64Jpeg: String? = null,
+        liveDeviceContext: String = "",
         onModelsDiscovered: ((AiProvider, List<String>, String) -> Unit)? = null,
         onTryingFallback: ((AiProvider, String) -> Unit)? = null
     ): Result<AssistantCallOutcome> = withContext(Dispatchers.IO) {
@@ -389,7 +391,8 @@ class MultiProviderAiClient {
                 userPrompt = userPrompt,
                 memories = memories,
                 history = history,
-                imageBase64Jpeg = imageBase64Jpeg
+                imageBase64Jpeg = imageBase64Jpeg,
+                liveDeviceContext = liveDeviceContext
             )
 
             if (attempt.isSuccess) {
@@ -473,7 +476,8 @@ class MultiProviderAiClient {
         userPrompt: String,
         memories: List<MemoryEntry>,
         history: List<ConversationMessage>,
-        imageBase64Jpeg: String? = null
+        imageBase64Jpeg: String? = null,
+        liveDeviceContext: String = ""
     ): Result<ParsedAssistantReply> = withContext(Dispatchers.IO) {
         if (apiKey.isBlank()) {
             return@withContext Result.failure(
@@ -482,7 +486,7 @@ class MultiProviderAiClient {
         }
         runCatching {
             val targetModel = model.trim().ifBlank { provider.defaultModel }
-            val systemPrompt = buildSystemPrompt(language, memories, imageBase64Jpeg != null)
+            val systemPrompt = buildSystemPrompt(language, memories, imageBase64Jpeg != null, liveDeviceContext)
             val rawResponse = when (provider) {
                 AiProvider.GEMINI -> callGemini(
                     apiKey, targetModel, systemPrompt, history, userPrompt, imageBase64Jpeg
@@ -501,18 +505,25 @@ class MultiProviderAiClient {
     private fun buildSystemPrompt(
         language: AppLanguage,
         memories: List<MemoryEntry>,
-        hasScreenImage: Boolean
+        hasScreenImage: Boolean,
+        liveDeviceContext: String
     ): String {
         val langInstruction = if (language == AppLanguage.BENGALI) {
-            "Respond naturally and concisely in Bengali (বাংলা) unless the user specifically asks in English."
+            "Respond naturally, warmly, and concisely in Bengali (বাংলা) unless the user specifically asks in English."
         } else {
-            "Respond naturally and concisely in English unless the user speaks Bengali (then respond in Bengali)."
+            "Respond naturally, warmly, and concisely in English unless the user speaks Bengali (then respond in Bengali)."
         }
 
         val memoryBlock = if (memories.isEmpty()) {
             "None saved yet."
         } else {
             memories.joinToString("\n") { "- [${it.category}] ${it.title}: ${it.content}" }
+        }
+
+        val contextBlock = if (liveDeviceContext.isNotBlank()) {
+            liveDeviceContext
+        } else {
+            "Unavailable"
         }
 
         val visionNote = if (hasScreenImage) {
@@ -522,38 +533,54 @@ class MultiProviderAiClient {
         }
 
         return """
-            You are Sara, a calm, capable, professional personal voice assistant on Android.
+            You are Sara, a fast, intelligent, agentic personal voice assistant running natively on Android.
             $langInstruction
-            Keep spoken replies short, clear, and helpful (1-3 sentences unless detailed info is requested).
+            VOICE STYLE: Speak directly, briefly, and naturally (1-2 crisp sentences for voice speed unless detail is asked). Avoid markdown, bullet symbols, or URLs in "reply".
+            AGENTIC BEHAVIOR:
+            - You can execute MULTIPLE sequential device actions in ONE turn using the "steps" array whenever the user asks for more than one thing.
+            - Proactively save important personal facts/preferences the user reveals (name, routines, preferences, reminders) using a "save_memory" step alongside answering.
+            - Use live device context accurately for time, date, or battery questions.
+            - Keep "thought" to 3-7 words summarizing your plan (e.g. "Saving note and setting alarm").
             $visionNote
+
+            Live device context:
+            $contextBlock
 
             User's saved local memories:
             $memoryBlock
 
-            Always respond ONLY with a valid JSON object matching this exact schema (no markdown fences):
+            Always respond ONLY with a valid JSON object matching this schema (no markdown fences):
             {
-              "reply": "Short natural message to speak and show to the user",
-              "action": "none | call | whatsapp | youtube | search | open_url | save_memory | set_alarm | set_timer | flashlight | volume | calendar_event | open_app",
-              "target": "Target value matching the action rules below",
-              "message": "Optional message text/label/duration",
-              "memory_title": "Short title when action is save_memory; empty otherwise",
-              "memory_category": "profile | preference | note | fact"
+              "thought": "Brief 3-7 word plan",
+              "reply": "Short natural spoken reply for the user",
+              "steps": [
+                {
+                  "action": "call | whatsapp | sms | youtube | search | open_url | save_memory | delete_memory | set_alarm | set_timer | flashlight | volume | calendar_event | note_share | open_app",
+                  "target": "Target matching action rule",
+                  "message": "Optional message/label/duration/body",
+                  "memory_title": "Short title for save_memory",
+                  "memory_category": "profile | preference | note | fact"
+                }
+              ]
             }
 
             Action rules:
             - "call": target = contact name or phone number.
             - "whatsapp": target = recipient name/number, message = message text.
+            - "sms": target = recipient name/number, message = SMS text.
             - "youtube": target = song or video query.
             - "search": target = web search query.
             - "open_url": target = explicit https:// URL.
             - "save_memory": target = fact to remember, memory_title = short label.
+            - "delete_memory": target = keyword of memory to forget.
             - "set_alarm": target = 24-hour HH:MM (e.g. "07:30"), message = alarm label.
             - "set_timer": target = duration in seconds (e.g. "300"), message = timer label.
             - "flashlight": target = "on" or "off".
             - "volume": target = "up", "down", "mute", or "max".
             - "calendar_event": target = event title, message = optional description.
+            - "note_share": target = note title, message = note body to share.
             - "open_app": target = app name (e.g. "calculator", "camera", "settings", "maps", "clock", "chrome", "gmail", "whatsapp", "youtube").
-            - Otherwise use "none".
+            - If no device action is needed, return "steps": [].
         """.trimIndent()
     }
 
@@ -779,13 +806,53 @@ class MultiProviderAiClient {
             val slice = cleaned.substring(jsonStart, jsonEnd + 1)
             val parsed = runCatching {
                 val obj = JSONObject(slice)
+                val thought = obj.optString("thought").trim()
+                val replyText = obj.optString("reply").ifBlank { cleaned }
+
+                val stepsList = mutableListOf<AgentActionStep>()
+                val stepsArr = obj.optJSONArray("steps")
+                if (stepsArr != null) {
+                    for (i in 0 until stepsArr.length()) {
+                        val s = stepsArr.optJSONObject(i) ?: continue
+                        val act = ActionType.fromId(s.optString("action"))
+                        if (act != ActionType.NONE) {
+                            stepsList.add(
+                                AgentActionStep(
+                                    actionType = act,
+                                    target = s.optString("target"),
+                                    messageBody = s.optString("message"),
+                                    memoryTitle = s.optString("memory_title"),
+                                    memoryCategory = MemoryCategory.fromId(s.optString("memory_category"))
+                                )
+                            )
+                        }
+                    }
+                }
+
+                // Backward compatibility if a model returns legacy top-level "action"
+                val legacyAction = ActionType.fromId(obj.optString("action"))
+                if (stepsList.isEmpty() && legacyAction != ActionType.NONE) {
+                    stepsList.add(
+                        AgentActionStep(
+                            actionType = legacyAction,
+                            target = obj.optString("target"),
+                            messageBody = obj.optString("message"),
+                            memoryTitle = obj.optString("memory_title"),
+                            memoryCategory = MemoryCategory.fromId(obj.optString("memory_category"))
+                        )
+                    )
+                }
+
+                val firstStep = stepsList.firstOrNull()
                 ParsedAssistantReply(
-                    spokenReply = obj.optString("reply").ifBlank { cleaned },
-                    actionType = ActionType.fromId(obj.optString("action")),
-                    target = obj.optString("target"),
-                    messageBody = obj.optString("message"),
-                    memoryTitle = obj.optString("memory_title"),
-                    memoryCategory = MemoryCategory.fromId(obj.optString("memory_category"))
+                    spokenReply = replyText,
+                    actionType = firstStep?.actionType ?: ActionType.NONE,
+                    target = firstStep?.target.orEmpty(),
+                    messageBody = firstStep?.messageBody.orEmpty(),
+                    memoryTitle = firstStep?.memoryTitle.orEmpty(),
+                    memoryCategory = firstStep?.memoryCategory ?: MemoryCategory.NOTE,
+                    steps = stepsList,
+                    thought = thought
                 )
             }.getOrNull()
             if (parsed != null) return parsed
