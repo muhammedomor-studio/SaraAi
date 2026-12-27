@@ -1,0 +1,6 @@
+{
+  "name": "Sara",
+  "description": "Personal AI voice assistant with multi-provider BYOK keys, local memory, floating top capsule, and screen vision.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

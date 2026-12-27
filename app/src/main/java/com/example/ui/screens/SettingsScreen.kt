@@ -1,0 +1,412 @@
+package com.example.ui.screens
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccessibilityNew
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Contacts
+import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import com.example.data.AppLanguage
+import com.example.data.AppStrings
+import com.example.data.ConfirmationMode
+import com.example.data.ThemeMode
+import com.example.data.UserPreferences
+import com.example.ui.PermissionsSnapshot
+
+@Composable
+fun SettingsScreen(
+    strings: AppStrings,
+    preferences: UserPreferences,
+    permissions: PermissionsSnapshot,
+    onSetLanguage: (AppLanguage) -> Unit,
+    onSetThemeMode: (ThemeMode, Offset) -> Unit,
+    onSetConfirmationMode: (ConfirmationMode) -> Unit,
+    onSetConfirmCalls: (Boolean) -> Unit,
+    onSetConfirmWhatsApp: (Boolean) -> Unit,
+    onSetConfirmOpens: (Boolean) -> Unit,
+    onSetAutoSpeak: (Boolean) -> Unit,
+    onSetSpeechRate: (Float) -> Unit,
+    onRequestMic: () -> Unit,
+    onRequestNotifications: () -> Unit,
+    onRequestCall: () -> Unit,
+    onRequestContacts: () -> Unit,
+    onOpenOverlaySettings: () -> Unit,
+    onOpenAccessibilitySettings: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    LazyColumn(
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+        modifier = modifier
+            .fillMaxSize()
+            .widthIn(max = 680.dp)
+    ) {
+        item(key = "settings_header") {
+            Column {
+                Text(
+                    text = strings.settingsTitle,
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = MaterialTheme.colorScheme.onBackground
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = strings.settingsSubtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
+        // Language & Appearance
+        item(key = "appearance_card") {
+            SettingsCard(title = strings.sectionAppearance) {
+                Text(
+                    text = strings.languageLabel,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    AppLanguage.entries.forEachIndexed { idx, lang ->
+                        SegmentedButton(
+                            shape = SegmentedButtonDefaults.itemShape(
+                                index = idx,
+                                count = AppLanguage.entries.size
+                            ),
+                            selected = preferences.language == lang,
+                            onClick = { onSetLanguage(lang) },
+                            modifier = Modifier.testTag("settings_lang_${lang.code}")
+                        ) {
+                            Text(lang.displayLabel)
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                Text(
+                    text = strings.themeLabel,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    val modes = listOf(ThemeMode.LIGHT to strings.lightMode, ThemeMode.DARK to strings.darkMode)
+                    modes.forEachIndexed { idx, (mode, label) ->
+                        var buttonOrigin by remember { mutableStateOf(Offset.Unspecified) }
+                        SegmentedButton(
+                            shape = SegmentedButtonDefaults.itemShape(index = idx, count = modes.size),
+                            selected = preferences.themeMode == mode,
+                            onClick = { onSetThemeMode(mode, buttonOrigin) },
+                            modifier = Modifier
+                                .onGloballyPositioned { coords ->
+                                    val pos = coords.positionInRoot()
+                                    buttonOrigin = Offset(
+                                        pos.x + coords.size.width / 2f,
+                                        pos.y + coords.size.height / 2f
+                                    )
+                                }
+                                .testTag("settings_theme_${mode.id}")
+                        ) {
+                            Text(label)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Confirmation Policy & Voice
+        item(key = "behavior_card") {
+            SettingsCard(title = strings.sectionBehavior) {
+                Text(
+                    text = strings.confirmationModeLabel,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    val choices = listOf(
+                        ConfirmationMode.ASK_FIRST to strings.modeAskFirst,
+                        ConfirmationMode.DIRECT to strings.modeDirect
+                    )
+                    choices.forEachIndexed { idx, (mode, label) ->
+                        SegmentedButton(
+                            shape = SegmentedButtonDefaults.itemShape(index = idx, count = choices.size),
+                            selected = preferences.confirmationMode == mode,
+                            onClick = { onSetConfirmationMode(mode) },
+                            modifier = Modifier.testTag("settings_confirm_${mode.id}")
+                        ) {
+                            Text(label)
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = if (preferences.confirmationMode == ConfirmationMode.ASK_FIRST) {
+                        strings.modeAskFirstDesc
+                    } else {
+                        strings.modeDirectDesc
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                if (preferences.confirmationMode == ConfirmationMode.ASK_FIRST) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(
+                        text = strings.perActionConfirmTitle,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    ToggleRow(strings.confirmCallsLabel, preferences.confirmCalls, onSetConfirmCalls)
+                    ToggleRow(strings.confirmWhatsAppLabel, preferences.confirmWhatsApp, onSetConfirmWhatsApp)
+                    ToggleRow(strings.confirmOpensLabel, preferences.confirmOpens, onSetConfirmOpens)
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Spacer(modifier = Modifier.height(8.dp))
+
+                ToggleRow(strings.autoSpeakLabel, preferences.autoSpeak, onSetAutoSpeak)
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(strings.speechSpeedLabel, style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        text = "${"%.1f".format(preferences.speechRate)}x",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                Slider(
+                    value = preferences.speechRate,
+                    onValueChange = onSetSpeechRate,
+                    valueRange = 0.7f..1.4f
+                )
+            }
+        }
+
+        // Permissions Checklist
+        item(key = "permissions_card") {
+            SettingsCard(title = strings.sectionPermissions) {
+                PermissionRow(
+                    icon = Icons.Filled.Mic,
+                    title = strings.permMic,
+                    description = strings.permMicDesc,
+                    granted = permissions.mic,
+                    actionLabel = strings.grant,
+                    strings = strings,
+                    onAction = onRequestMic
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(vertical = 8.dp))
+                PermissionRow(
+                    icon = Icons.Filled.Notifications,
+                    title = strings.permNotifications,
+                    description = strings.permNotificationsDesc,
+                    granted = permissions.notifications,
+                    actionLabel = strings.grant,
+                    strings = strings,
+                    onAction = onRequestNotifications
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(vertical = 8.dp))
+                PermissionRow(
+                    icon = Icons.Filled.Call,
+                    title = strings.permCalls,
+                    description = strings.permCallsDesc,
+                    granted = permissions.calls,
+                    actionLabel = strings.grant,
+                    strings = strings,
+                    onAction = onRequestCall
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(vertical = 8.dp))
+                PermissionRow(
+                    icon = Icons.Filled.Contacts,
+                    title = strings.permContacts,
+                    description = strings.permContactsDesc,
+                    granted = permissions.contacts,
+                    actionLabel = strings.grant,
+                    strings = strings,
+                    onAction = onRequestContacts
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(vertical = 8.dp))
+                PermissionRow(
+                    icon = Icons.Filled.Layers,
+                    title = strings.permOverlay,
+                    description = strings.permOverlayDesc,
+                    granted = permissions.overlay,
+                    actionLabel = strings.openSettings,
+                    strings = strings,
+                    onAction = onOpenOverlaySettings
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(vertical = 8.dp))
+                PermissionRow(
+                    icon = Icons.Filled.AccessibilityNew,
+                    title = strings.permAccessibility,
+                    description = strings.permAccessibilityDesc,
+                    granted = permissions.accessibility,
+                    actionLabel = strings.openSettings,
+                    strings = strings,
+                    onAction = onOpenAccessibilitySettings
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsCard(
+    title: String,
+    content: @Composable () -> Unit
+) {
+    Card(
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+            content()
+        }
+    }
+}
+
+@Composable
+private fun ToggleRow(
+    label: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.weight(1f)
+        )
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun PermissionRow(
+    icon: ImageVector,
+    title: String,
+    description: String,
+    granted: Boolean,
+    actionLabel: String,
+    strings: AppStrings,
+    onAction: () -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = if (granted) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(22.dp)
+        )
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(text = title, style = MaterialTheme.typography.titleSmall)
+            Text(
+                text = description,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        if (granted) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.CheckCircle,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = strings.permGranted,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                    )
+                }
+            }
+        } else {
+            OutlinedButton(
+                onClick = onAction,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+            ) {
+                Text(actionLabel)
+            }
+        }
+    }
+}

@@ -1,0 +1,12 @@
+<resources>
+    <string name="app_name">Sara</string>
+    <string name="app_subtitle">Personal Assistant</string>
+    <string name="tile_label_sara">Sara</string>
+    <string name="tile_label_screen_share">Sara Vision</string>
+    <string name="notification_channel_name">Sara Assistant Service</string>
+    <string name="notification_channel_desc">Keeps Sara floating shortcut and voice assistant ready in the background.</string>
+    <string name="notification_title_active">Sara is ready</string>
+    <string name="notification_text_idle">Tap to open or use the floating capsule.</string>
+    <string name="notification_text_vision">Screen Vision is active on demand.</string>
+    <string name="accessibility_service_description">Optional helper used only when you ask Sara to send a WhatsApp message or read on-screen text automatically.</string>
+</resources>

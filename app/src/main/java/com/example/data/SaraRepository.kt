@@ -1,0 +1,75 @@
+package com.example.data
+
+import com.example.data.db.ActionLog
+import com.example.data.db.ActionLogDao
+import com.example.data.db.ConversationMessage
+import com.example.data.db.MemoryDao
+import com.example.data.db.MemoryEntry
+import com.example.data.db.MessageDao
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
+
+class SaraRepository(
+    private val memoryDao: MemoryDao,
+    private val messageDao: MessageDao,
+    private val actionLogDao: ActionLogDao,
+    val keyVault: EncryptedKeyVault,
+    val preferencesRepo: SaraPreferencesRepository
+) {
+    val memories: Flow<List<MemoryEntry>> = memoryDao.observeAll()
+    val messages: Flow<List<ConversationMessage>> = messageDao.observeAll()
+    val actionLogs: Flow<List<ActionLog>> = actionLogDao.observeRecent()
+    val preferences: Flow<UserPreferences> = preferencesRepo.preferences
+    val providerConfigs: StateFlow<Map<AiProvider, ProviderKeyState>> = keyVault.configs
+
+    suspend fun getMemoriesSnapshot(): List<MemoryEntry> = memoryDao.getRecentSnapshot()
+
+    suspend fun getRecentMessagesContext(): List<ConversationMessage> =
+        messageDao.getRecentContext().reversed()
+
+    suspend fun saveMemory(
+        title: String,
+        content: String,
+        category: MemoryCategory,
+        existingId: Long = 0L
+    ) {
+        val entry = MemoryEntry(
+            id = existingId,
+            title = title.trim(),
+            content = content.trim(),
+            category = category.id,
+            updatedAt = System.currentTimeMillis()
+        )
+        if (existingId == 0L) memoryDao.insert(entry) else memoryDao.update(entry)
+    }
+
+    suspend fun deleteMemory(id: Long) = memoryDao.deleteById(id)
+
+    suspend fun appendMessage(
+        role: String,
+        text: String,
+        providerName: String = "",
+        hasScreenAttached: Boolean = false
+    ) {
+        messageDao.insert(
+            ConversationMessage(
+                role = role,
+                text = text,
+                providerName = providerName,
+                hasScreenAttached = hasScreenAttached
+            )
+        )
+    }
+
+    suspend fun clearConversation() = messageDao.clearAll()
+
+    suspend fun logAction(actionType: ActionType, targetSummary: String, status: String) {
+        actionLogDao.insert(
+            ActionLog(
+                actionType = actionType.id,
+                targetSummary = targetSummary,
+                status = status
+            )
+        )
+    }
+}
