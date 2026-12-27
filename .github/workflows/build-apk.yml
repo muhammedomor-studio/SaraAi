@@ -1,7 +1,16 @@
-name: Build Sara APK
+name: Build Sara APK (GHbuilder Compatible)
 
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag name (e.g. V1.0.0)"
+        required: false
+        default: "latest"
+      build_variant:
+        description: "Build variant (debug or release)"
+        required: false
+        default: "auto"
   push:
     branches: [main, master]
     tags: ["v*", "V*"]
@@ -27,54 +36,74 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
+      - name: Accept Android SDK licenses & install required SDK components
+        run: |
+          yes | sdkmanager --licenses || true
+          sdkmanager "platform-tools" "platforms;android-37" "build-tools;37.0.0" || \
+            sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0" || true
+          echo "sdk.dir=${ANDROID_SDK_ROOT:-$ANDROID_HOME}" > local.properties
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Prepare .env and debug keystore
+      - name: Prepare .env, wrapper permissions & keystore
         run: |
           if [ ! -f .env ] && [ -f .env.example ]; then
             cp .env.example .env
           fi
-          if [ ! -f debug.keystore ]; then
+          if [ ! -s debug.keystore ]; then
             if [ -f debug.keystore.base64 ]; then
-              base64 -d debug.keystore.base64 > debug.keystore
-            else
-              keytool -genkeypair -v \
-                -keystore debug.keystore \
-                -storepass android \
-                -alias androiddebugkey \
-                -keypass android \
-                -keyalg RSA \
-                -keysize 2048 \
-                -validity 10000 \
-                -dname "CN=Android Debug,O=Android,C=US"
+              base64 -d debug.keystore.base64 > debug.keystore || rm -f debug.keystore
             fi
+          fi
+          if [ ! -s debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
           fi
           chmod +x ./gradlew
 
-      - name: Build APK (Signed Release if secrets set, else Zero-Config Debug)
+      - name: Build APK (com.sara.ai)
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
+          REQUESTED_VARIANT: ${{ github.event.inputs.build_variant }}
         run: |
-          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
-            echo "Building signed release APK..."
-            echo "$KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
-            ./gradlew assembleRelease --no-daemon --stacktrace
+          if [ "$REQUESTED_VARIANT" = "release" ] || { [ "$REQUESTED_VARIANT" != "debug" ] && [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; }; then
+            if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+              echo "Building signed release APK..."
+              echo "$KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
+              ./gradlew assembleRelease --no-daemon --no-configuration-cache --stacktrace
+            else
+              echo "Release signing secrets missing — falling back to signed debug APK..."
+              ./gradlew assembleDebug --no-daemon --no-configuration-cache --stacktrace
+            fi
           else
-            echo "No release signing secrets found — building zero-config debug APK..."
-            ./gradlew assembleDebug --no-daemon --stacktrace
+            echo "Building zero-config installable debug APK..."
+            ./gradlew assembleDebug --no-daemon --no-configuration-cache --stacktrace
           fi
 
-      - name: Collect APK artifact
+      - name: Collect APK outputs (base.apk & Sara-com.sara.ai.apk)
         run: |
           mkdir -p dist
           if [ -f app/build/outputs/apk/release/app-release.apk ]; then
-            cp app/build/outputs/apk/release/app-release.apk dist/Sara-com.sara.ai-release.apk
+            cp app/build/outputs/apk/release/app-release.apk dist/base.apk
+            cp app/build/outputs/apk/release/app-release.apk dist/Sara-com.sara.ai.apk
           elif [ -f app/build/outputs/apk/debug/app-debug.apk ]; then
-            cp app/build/outputs/apk/debug/app-debug.apk dist/Sara-com.sara.ai-debug.apk
+            cp app/build/outputs/apk/debug/app-debug.apk dist/base.apk
+            cp app/build/outputs/apk/debug/app-debug.apk dist/Sara-com.sara.ai.apk
+          else
+            echo "No APK found!"
+            find app/build/outputs -maxdepth 4 || true
+            exit 1
           fi
           ls -lh dist/
 
@@ -85,8 +114,16 @@ jobs:
           path: dist/*.apk
           if-no-files-found: error
 
-      - name: Publish GitHub Release on Tag
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Publish GitHub Release (base.apk)
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/*.apk
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || (github.event.inputs.release_tag != '' && github.event.inputs.release_tag || 'latest') }}
+          name: Sara ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || (github.event.inputs.release_tag != '' && github.event.inputs.release_tag || 'Latest Build') }}
+          body: |
+            Automated APK build for **Sara — Personal Assistant** (`com.sara.ai`).
+            - Direct install file: `base.apk`
+            - Add your own Gemini, ChatGPT, or Claude API key inside **AI Vault** after installing.
+          files: |
+            dist/base.apk
+            dist/Sara-com.sara.ai.apk
+          make_latest: "true"
