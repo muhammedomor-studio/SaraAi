@@ -28,8 +28,12 @@ import androidx.compose.material.icons.filled.Contacts
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Assistant
 import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.NotificationsActive
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -104,9 +108,12 @@ fun SettingsScreen(
     onRequestContacts: () -> Unit,
     onOpenOverlaySettings: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
+    onOpenNotificationReaderSettings: () -> Unit,
+    onOpenDefaultAssistantSettings: () -> Unit,
     onOpenBatterySettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    var showSafetyDialog by remember { mutableStateOf(false) }
     LazyColumn(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -629,6 +636,26 @@ fun SettingsScreen(
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(vertical = 8.dp))
                 PermissionRow(
+                    icon = Icons.Filled.NotificationsActive,
+                    title = strings.permNotifReader,
+                    description = strings.permNotifReaderDesc,
+                    granted = permissions.notificationListener,
+                    actionLabel = strings.openSettings,
+                    strings = strings,
+                    onAction = onOpenNotificationReaderSettings
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(vertical = 8.dp))
+                PermissionRow(
+                    icon = Icons.Filled.Assistant,
+                    title = strings.permDefaultAssistant,
+                    description = strings.permDefaultAssistantDesc,
+                    granted = false,
+                    actionLabel = strings.openSettings,
+                    strings = strings,
+                    onAction = onOpenDefaultAssistantSettings
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(vertical = 8.dp))
+                PermissionRow(
                     icon = Icons.Filled.BatteryChargingFull,
                     title = strings.permBattery,
                     description = strings.permBatteryDesc,
@@ -637,8 +664,41 @@ fun SettingsScreen(
                     strings = strings,
                     onAction = onOpenBatterySettings
                 )
+                Spacer(modifier = Modifier.height(14.dp))
+                OutlinedButton(
+                    onClick = { showSafetyDialog = true },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_safety_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Security,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(strings.safetySummaryButton)
+                }
             }
         }
+    }
+
+    if (showSafetyDialog) {
+        AlertDialog(
+            onDismissRequest = { showSafetyDialog = false },
+            title = { Text(strings.safetySummaryTitle) },
+            text = {
+                Text(
+                    text = strings.safetySummaryBody,
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { showSafetyDialog = false }) {
+                    Text(strings.save)
+                }
+            }
+        )
     }
 }
 

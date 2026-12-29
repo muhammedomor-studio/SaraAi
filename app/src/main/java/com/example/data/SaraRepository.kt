@@ -63,7 +63,10 @@ class SaraRepository(
         content: String,
         category: MemoryCategory,
         existingId: Long = 0L
-    ) {
+    ): Boolean {
+        if (com.example.actions.OrionSafety.containsSecretForMemory("$title $content")) {
+            return false
+        }
         val entry = MemoryEntry(
             id = existingId,
             title = title.trim(),
@@ -72,7 +75,10 @@ class SaraRepository(
             updatedAt = System.currentTimeMillis()
         )
         if (existingId == 0L) memoryDao.insert(entry) else memoryDao.update(entry)
+        return true
     }
+
+    suspend fun clearMemories() = memoryDao.clearAll()
 
     suspend fun deleteMemory(id: Long) = memoryDao.deleteById(id)
 
@@ -100,8 +106,8 @@ class SaraRepository(
             )
         }
         return JSONObject()
-            .put("app", "Sara")
-            .put("version", 1)
+            .put("app", "Orion")
+            .put("version", 2)
             .put("exportedAt", System.currentTimeMillis())
             .put("memories", array)
             .toString(2)

@@ -306,7 +306,7 @@ class SaraForegroundService : Service() {
             Intent(this, SaraForegroundService::class.java).apply { action = ACTION_STOP },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val title = if (bn) "Sara প্রস্তুত আছে" else getString(R.string.notification_title_active)
+        val title = if (bn) "Orion প্রস্তুত আছে" else getString(R.string.notification_title_active)
         val text = when {
             visionOn && bn -> "স্ক্রিন ভিশন চালু আছে।"
             visionOn -> getString(R.string.notification_text_vision)
@@ -367,7 +367,7 @@ class SaraForegroundService : Service() {
         imageReader = reader
         mediaProjection = projection
         virtualDisplay = projection.createVirtualDisplay(
-            "SaraVision",
+            "OrionVision",
             captureWidth,
             captureHeight,
             metrics.densityDpi,
@@ -379,7 +379,7 @@ class SaraForegroundService : Service() {
 
         isVisionActive.value = true
         isVisionPaused = false
-        capsule.setStatus("Sara • Vision", busy = false, visionActive = true)
+        capsule.setStatus("Orion • Vision", busy = false, visionActive = true)
         refreshNotification()
 
         scope.launch {
@@ -403,7 +403,7 @@ class SaraForegroundService : Service() {
         mediaProjection = null
         isVisionActive.value = false
         isVisionPaused = false
-        capsule.setStatus("Sara", busy = false, visionActive = false)
+        capsule.setStatus("Orion", busy = false, visionActive = false)
         refreshNotification()
         scope.launch {
             repository.preferencesRepo.setScreenVisionEnabled(false)
@@ -411,6 +411,16 @@ class SaraForegroundService : Service() {
     }
 
     private suspend fun captureScreenJpegBase64(): String? = withContext(Dispatchers.IO) {
+        // 1) Prefer Orion's zero-popup Android 11+ Accessibility screenshot when enabled
+        if (SaraAccessibilityService.isRunning && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val axShot = kotlinx.coroutines.suspendCancellableCoroutine<String?> { cont ->
+                SaraAccessibilityService.takeScreenshotBase64 { result ->
+                    if (cont.isActive) cont.resumeWith(Result.success(result))
+                }
+            }
+            if (!axShot.isNullOrBlank()) return@withContext axShot
+        }
+        // 2) Fallback to active MediaProjection VirtualDisplay
         val reader = imageReader ?: return@withContext null
         if (mediaProjection == null || virtualDisplay == null || captureWidth <= 0 || captureHeight <= 0) {
             return@withContext null
@@ -455,8 +465,8 @@ class SaraForegroundService : Service() {
         isVisionPaused = !isVisionPaused
         capsule.setStatus(
             label = when {
-                isVisionPaused -> if (bn) "Sara • বিরতি" else "Sara • Paused"
-                else -> "Sara • Vision"
+                isVisionPaused -> if (bn) "Orion • বিরতি" else "Orion • Paused"
+                else -> "Orion • Vision"
             },
             busy = false,
             visionActive = !isVisionPaused
@@ -490,9 +500,9 @@ class SaraForegroundService : Service() {
         if (!PermissionHelper.hasMicPermission(this)) {
             capsule.showMiniReply(
                 if (currentLanguage == AppLanguage.BENGALI) {
-                    "আগে Sara অ্যাপ থেকে মাইক্রোফোন পারমিশন দিন।"
+                    "আগে Orion অ্যাপ থেকে মাইক্রোফোন পারমিশন দিন।"
                 } else {
-                    "Grant Microphone permission in Sara first."
+                    "Grant Microphone permission in Orion first."
                 }
             )
             return
@@ -516,7 +526,7 @@ class SaraForegroundService : Service() {
                 },
                 onError = { err ->
                     capsule.setStatus(
-                        if (isVisionActive.value) "Sara • Vision" else "Sara",
+                        if (isVisionActive.value) "Orion • Vision" else "Orion",
                         busy = false,
                         visionActive = isVisionActive.value
                     )
@@ -535,12 +545,12 @@ class SaraForegroundService : Service() {
             if (allConfigs.values.none { it.isConfigured }) {
                 capsule.showMiniReply(
                     if (bn) {
-                        "Sara AI ভল্টে আপনার ${prefs.activeProvider.displayName} API কি যুক্ত করুন।"
+                        "Orion AI ভল্টে আপনার ${prefs.activeProvider.displayName} API কি যুক্ত করুন।"
                     } else {
-                        "Add your ${prefs.activeProvider.displayName} API key in Sara AI Vault."
+                        "Add your ${prefs.activeProvider.displayName} API key in Orion AI Vault."
                     }
                 )
-                capsule.setStatus("Sara", busy = false, visionActive = isVisionActive.value)
+                capsule.setStatus("Orion", busy = false, visionActive = isVisionActive.value)
                 if (prefs.wakeWordEnabled) wakeWordController.resume(prefs.language)
                 return@launch
             }
@@ -597,9 +607,9 @@ class SaraForegroundService : Service() {
 
             capsule.setStatus(
                 label = when {
-                    isVisionPaused -> if (bn) "Sara • বিরতি" else "Sara • Paused"
-                    isVisionActive.value -> "Sara • Vision"
-                    else -> "Sara"
+                    isVisionPaused -> if (bn) "Orion • বিরতি" else "Orion • Paused"
+                    isVisionActive.value -> "Orion • Vision"
+                    else -> "Orion"
                 },
                 busy = false,
                 visionActive = isVisionActive.value && !isVisionPaused
@@ -638,9 +648,9 @@ class SaraForegroundService : Service() {
                     if (needsConfirm) {
                         capsule.showMiniReply(
                             if (bn) {
-                                "${step.target} কনফার্ম করতে Sara অ্যাপ খুলুন (Ask First চালু আছে)।"
+                                "${step.target} কনফার্ম করতে Orion অ্যাপ খুলুন (Ask First চালু আছে)।"
                             } else {
-                                "Open Sara to confirm ${step.actionType.id} to ${step.target} (Ask First is enabled)."
+                                "Open Orion to confirm ${step.actionType.id} to ${step.target} (Ask First is enabled)."
                             }
                         )
                     } else {

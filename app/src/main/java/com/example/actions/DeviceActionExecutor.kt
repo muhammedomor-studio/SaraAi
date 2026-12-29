@@ -60,6 +60,9 @@ class DeviceActionExecutor(private val context: Context) {
         if (phone.isNullOrBlank()) {
             return ActionResult(false, "No phone number found for \"$displayName\"")
         }
+        if (!OrionSafety.isDialableNumber(phone)) {
+            return ActionResult(false, "Blocked unsafe or USSD dial string")
+        }
 
         val hasCallPerm = ContextCompat.checkSelfPermission(
             context,
@@ -264,7 +267,7 @@ class DeviceActionExecutor(private val context: Context) {
         val safeDurationMs = durationMinutes.coerceIn(5, 1440) * 60 * 1000L
         val intent = Intent(Intent.ACTION_INSERT).apply {
             data = CalendarContract.Events.CONTENT_URI
-            putExtra(CalendarContract.Events.TITLE, title.trim().ifBlank { "Sara Event" })
+            putExtra(CalendarContract.Events.TITLE, title.trim().ifBlank { "Orion Event" })
             if (description.isNotBlank()) putExtra(CalendarContract.Events.DESCRIPTION, description.trim())
             putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, startMillis)
             putExtra(CalendarContract.EXTRA_EVENT_END_TIME, startMillis + safeDurationMs)
@@ -295,6 +298,9 @@ class DeviceActionExecutor(private val context: Context) {
     }
 
     fun openAppByName(rawName: String): ActionResult {
+        if (OrionSafety.isBlockedApp(rawName)) {
+            return ActionResult(false, "Blocked for safety: banking, wallet, or password apps cannot be opened by AI")
+        }
         val name = rawName.trim().lowercase()
         val intent = when {
             name.contains("setting") || name.contains("সেটিং") -> Intent(Settings.ACTION_SETTINGS)
@@ -325,6 +331,41 @@ class DeviceActionExecutor(private val context: Context) {
         }
     }
 
+    fun listInstalledApps(maxCount: Int = 80): List<String> {
+        val pm = context.packageManager
+        val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val apps = runCatching {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(mainIntent, PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(mainIntent, 0)
+            }
+        }.getOrNull().orEmpty()
+        return apps.mapNotNull { info ->
+            val label = info.loadLabel(pm).toString().trim()
+            val pkg = info.activityInfo.packageName
+            if (label.isBlank() || OrionSafety.isBlockedApp(label, pkg)) null else label
+        }.distinct().sorted().take(maxCount)
+    }
+
+    fun openCamera(frontFacing: Boolean = false): ActionResult {
+        val intent = Intent(android.provider.MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).apply {
+            if (frontFacing) {
+                putExtra("android.intent.extras.CAMERA_FACING", 1)
+                putExtra("android.intent.extras.LENS_FACING_FRONT", 1)
+                putExtra("android.intent.extra.USE_FRONT_CAMERA", true)
+            }
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching {
+            context.startActivity(intent)
+            ActionResult(true, if (frontFacing) "Selfie camera opened" else "Camera opened")
+        }.getOrElse {
+            ActionResult(false, it.message ?: "Unable to open camera")
+        }
+    }
+
     private fun findInstalledAppLaunchIntent(queryLower: String): Intent? {
         if (queryLower.isBlank()) return null
         val pm = context.packageManager
@@ -346,11 +387,16 @@ class DeviceActionExecutor(private val context: Context) {
             label.contains(queryLower) || it.activityInfo.packageName.lowercase().contains(queryLower)
         }
         val pkg = contains?.activityInfo?.packageName ?: return null
+        val label = contains.loadLabel(pm).toString()
+        if (OrionSafety.isBlockedApp(label, pkg)) return null
         return pm.getLaunchIntentForPackage(pkg)
     }
 
     fun sendSms(rawTarget: String, message: String): ActionResult {
         val (displayName, phone) = resolveContactOrNumber(rawTarget)
+        if (!phone.isNullOrBlank() && !OrionSafety.isDialableNumber(phone)) {
+            return ActionResult(false, "Blocked unsafe or USSD SMS target")
+        }
         val uri = if (!phone.isNullOrBlank()) Uri.parse("smsto:$phone") else Uri.parse("smsto:")
         val intent = Intent(Intent.ACTION_SENDTO, uri).apply {
             putExtra("sms_body", message.trim())
@@ -369,7 +415,7 @@ class DeviceActionExecutor(private val context: Context) {
         if (content.isBlank()) return ActionResult(false, "Nothing to share")
         val sendIntent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
-            putExtra(Intent.EXTRA_SUBJECT, title.trim().ifBlank { "Sara Note" })
+            putExtra(Intent.EXTRA_SUBJECT, title.trim().ifBlank { "Orion Note" })
             putExtra(Intent.EXTRA_TEXT, content)
         }
         val chooser = Intent.createChooser(sendIntent, title.ifBlank { "Share" }).apply {

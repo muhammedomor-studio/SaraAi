@@ -1,12 +1,12 @@
 <resources>
-    <string name="app_name">Sara</string>
+    <string name="app_name">Orion</string>
     <string name="app_subtitle">Personal Assistant</string>
-    <string name="tile_label_sara">Sara</string>
-    <string name="tile_label_screen_share">Sara Vision</string>
-    <string name="notification_channel_name">Sara Assistant Service</string>
-    <string name="notification_channel_desc">Keeps Sara floating shortcut and voice assistant ready in the background.</string>
-    <string name="notification_title_active">Sara is ready</string>
-    <string name="notification_text_idle">Tap to open or use the floating capsule.</string>
+    <string name="tile_label_sara">Orion</string>
+    <string name="tile_label_screen_share">Orion Vision</string>
+    <string name="notification_channel_name">Orion Assistant Service</string>
+    <string name="notification_channel_desc">Keeps Orion edge capsule and real-time voice assistant ready in the background.</string>
+    <string name="notification_title_active">Orion is ready</string>
+    <string name="notification_text_idle">Tap the side capsule to speak or control your screen.</string>
     <string name="notification_text_vision">Screen Vision is active on demand.</string>
-    <string name="accessibility_service_description">Optional helper used only when you ask Sara to send a WhatsApp message or read on-screen text automatically.</string>
+    <string name="accessibility_service_description">Optional helper used when you ask Orion to read/control the screen, capture zero-popup screenshots, or assist WhatsApp actions.</string>
 </resources>

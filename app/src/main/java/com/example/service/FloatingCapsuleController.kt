@@ -155,7 +155,7 @@ class FloatingCapsuleController(
         headerRow.addView(headerLogo, LinearLayout.LayoutParams(dp(26), dp(26)))
 
         val label = TextView(context).apply {
-            text = "Sara"
+            text = "Orion"
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)

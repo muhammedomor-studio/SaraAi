@@ -29,16 +29,17 @@ class WakeWordController(
 
     // Multi-word wake phrases only to prevent false triggers during normal conversation
     private val wakePhrases = listOf(
-        "hey sara",
-        "hi sara",
-        "hello sara",
-        "ok sara",
-        "okay sara",
-        "হেই সারা",
-        "ওকে সারা",
-        "হ্যালো সারা",
-        "শোনো সারা",
-        "আরে সারা"
+        "hey orion",
+        "hi orion",
+        "hello orion",
+        "ok orion",
+        "okay orion",
+        "হেই অরিয়ন",
+        "ওকে অরিয়ন",
+        "হ্যালো অরিয়ন",
+        "হেই ওরিয়ন",
+        "ওকে ওরিয়ন",
+        "শোনো অরিয়ন"
     )
 
     private val restartRunnable = Runnable {

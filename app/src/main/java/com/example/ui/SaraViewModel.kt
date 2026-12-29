@@ -8,7 +8,9 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.SaraApp
 import com.example.actions.DeviceContextProvider
+import com.example.actions.OrionLiveTools
 import com.example.actions.PermissionHelper
+import com.example.ai.GeminiLiveClient
 import com.example.ai.MultiProviderAiClient
 import com.example.data.ActionType
 import com.example.data.AgentActionStep
@@ -31,10 +33,12 @@ import com.example.data.VoiceState
 import com.example.data.db.ActionLog
 import com.example.data.db.ConversationMessage
 import com.example.data.db.MemoryEntry
+import com.example.service.SaraAccessibilityService
 import com.example.service.SaraForegroundService
 import com.example.service.ScreenCaptureConsentActivity
 import com.example.voice.VoiceEngine
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -56,6 +60,7 @@ data class PermissionsSnapshot(
     val contacts: Boolean = false,
     val overlay: Boolean = false,
     val accessibility: Boolean = false,
+    val notificationListener: Boolean = false,
     val batteryUnrestricted: Boolean = false
 )
 
@@ -85,7 +90,8 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
     val isFloatingRunning: StateFlow<Boolean> = SaraForegroundService.isRunning
     val isVisionActive: StateFlow<Boolean> = SaraForegroundService.isVisionActive
     val partialTranscript: StateFlow<String> = voiceEngine.partialTranscript
-    val audioLevel: StateFlow<Float> = voiceEngine.audioLevel
+    private val _audioLevel = MutableStateFlow(0f)
+    val audioLevel: StateFlow<Float> = _audioLevel.asStateFlow()
     val isSynthesizingVoice: StateFlow<Boolean> = voiceEngine.isSynthesizing
     val lastVoiceLabel: StateFlow<String> = voiceEngine.lastVoiceLabel
 
@@ -122,6 +128,13 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
     val toastEvent: SharedFlow<String> = _toastEvent.asSharedFlow()
 
     private var liveLoopPausedByUser = false
+    private var liveClient: GeminiLiveClient? = null
+    private var liveTools: OrionLiveTools? = null
+    private var liveModelsQueue: List<String> = emptyList()
+    private var liveModelIndex = 0
+    private var liveSearchEnabled = true
+    private var liveScreenStreamJob: Job? = null
+    private var liveSessionActive = false
 
     init {
         refreshPermissions()
@@ -156,6 +169,13 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+        viewModelScope.launch {
+            voiceEngine.audioLevel.collect { level ->
+                if (!liveSessionActive) {
+                    _audioLevel.value = level
+                }
+            }
+        }
     }
 
     fun selectTab(tab: AppTab) {
@@ -172,6 +192,7 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
             contacts = PermissionHelper.hasContactsPermission(app),
             overlay = overlayGranted,
             accessibility = PermissionHelper.isAccessibilityEnabled(),
+            notificationListener = PermissionHelper.isNotificationListenerEnabled(app),
             batteryUnrestricted = PermissionHelper.isIgnoringBatteryOptimizations(app)
         )
         // Auto-restore capsule if user left Top Capsule enabled and OS restarted the process
@@ -245,8 +266,11 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
     fun setLiveConversationMode(enabled: Boolean) {
         liveLoopPausedByUser = !enabled
         viewModelScope.launch { repository.preferencesRepo.setLiveConversationMode(enabled) }
-        if (!enabled && _voiceState.value == VoiceState.LISTENING) {
-            voiceEngine.stopListening()
+        if (!enabled) {
+            stopGeminiLiveSession()
+            if (_voiceState.value == VoiceState.LISTENING) {
+                voiceEngine.stopListening()
+            }
         }
     }
 
@@ -254,7 +278,14 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
         val next = !preferences.value.liveConversationMode
         setLiveConversationMode(next)
         if (next && PermissionHelper.hasMicPermission(app) && _voiceState.value == VoiceState.IDLE) {
-            startVoiceListening(fastTurnTaking = true)
+            startVoiceOrLive(fastTurnTaking = true)
+        }
+    }
+
+    fun startFromAssist() {
+        if (!PermissionHelper.hasMicPermission(app)) return
+        if (_voiceState.value == VoiceState.IDLE || _voiceState.value == VoiceState.ERROR) {
+            startVoiceOrLive(fastTurnTaking = true)
         }
     }
 
@@ -281,9 +312,9 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
         val prefs = preferences.value
         val strings = StringsProvider.forLanguage(prefs.language)
         val sample = if (prefs.language == AppLanguage.BENGALI) {
-            "হ্যালো! আমি সারা, আপনার পার্সোনাল এআই অ্যাসিস্ট্যান্ট। বলুন, আজ আপনাকে কীভাবে সাহায্য করতে পারি?"
+            "হ্যালো! আমি অরিয়ন, আপনার পার্সোনাল এআই অ্যাসিস্ট্যান্ট। বলুন, আজ আপনাকে কীভাবে সাহায্য করতে পারি?"
         } else {
-            "Hi! I am Sara, your personal AI assistant. Tell me what you need and I will handle it right away."
+            "Hi! I am Orion, your personal AI assistant. Tell me what you need and I will handle it right away."
         }
         _isPreviewingVoice.value = true
         voiceEngine.speak(
@@ -561,6 +592,13 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
     // ---- Voice & Command Handling ----
     fun onOrbTapped() {
         val prefs = preferences.value
+        if (liveSessionActive) {
+            liveLoopPausedByUser = true
+            voiceEngine.pulseHaptic(prefs.hapticFeedback)
+            stopGeminiLiveSession()
+            _voiceState.value = VoiceState.IDLE
+            return
+        }
         when (_voiceState.value) {
             VoiceState.LISTENING -> {
                 liveLoopPausedByUser = true
@@ -573,7 +611,7 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
                 if (prefs.liveConversationMode) {
                     // Instant barge-in!
                     liveLoopPausedByUser = false
-                    startVoiceListening(fastTurnTaking = true)
+                    startVoiceOrLive(fastTurnTaking = true)
                 }
             }
             VoiceState.THINKING -> {
@@ -583,9 +621,158 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
             VoiceState.IDLE, VoiceState.ERROR -> {
                 liveLoopPausedByUser = false
                 voiceEngine.pulseHaptic(prefs.hapticFeedback, strong = true)
-                startVoiceListening(fastTurnTaking = prefs.liveConversationMode)
+                startVoiceOrLive(fastTurnTaking = prefs.liveConversationMode)
             }
         }
+    }
+
+    private fun startVoiceOrLive(fastTurnTaking: Boolean) {
+        val prefs = preferences.value
+        val geminiCfg = repository.providerConfigs.value[AiProvider.GEMINI]
+        if (prefs.liveConversationMode && geminiCfg?.isConfigured == true && PermissionHelper.hasMicPermission(app)) {
+            startGeminiLiveSession(geminiCfg.apiKey)
+        } else {
+            startVoiceListening(fastTurnTaking = fastTurnTaking)
+        }
+    }
+
+    private fun startGeminiLiveSession(geminiKey: String) {
+        val prefs = preferences.value
+        val strings = StringsProvider.forLanguage(prefs.language)
+        stopGeminiLiveSession()
+        liveSessionActive = true
+        _voiceState.value = VoiceState.LISTENING
+        _statusHint.value = strings.liveWsConnecting
+        _agentThought.value = null
+
+        viewModelScope.launch {
+            val memoriesText = repository.getRelevantMemories("live voice context", 20)
+                .joinToString("\n") { "- ${it.title}: ${it.content}" }
+            if (liveModelsQueue.isEmpty()) {
+                liveModelsQueue = GeminiLiveClient.discoverLiveModels(app.httpClient, geminiKey)
+                liveModelIndex = 0
+                liveSearchEnabled = true
+            }
+            if (!liveSessionActive) return@launch
+            launchNextLiveModel(geminiKey, memoriesText)
+        }
+    }
+
+    private fun launchNextLiveModel(geminiKey: String, memorySummary: String) {
+        val prefs = preferences.value
+        val strings = StringsProvider.forLanguage(prefs.language)
+        val model = liveModelsQueue.getOrNull(liveModelIndex)
+        if (model == null) {
+            stopGeminiLiveSession()
+            _toastEvent.tryEmit(strings.liveWsFallback)
+            _statusHint.value = strings.liveWsFallback
+            if (!liveLoopPausedByUser && PermissionHelper.hasMicPermission(app)) {
+                startVoiceListening(fastTurnTaking = true)
+            }
+            return
+        }
+
+        val tools = OrionLiveTools(
+            scope = viewModelScope,
+            repository = repository,
+            coordinator = actionCoordinator,
+            onStartScreenView = { startLiveScreenStreaming() },
+            onStopScreenView = { stopLiveScreenStreaming() },
+            onLogMessage = { line -> _agentThought.value = line }
+        )
+        liveTools = tools
+
+        val voiceName = prefs.selectedVoiceName.takeIf {
+            it.isNotBlank() && it !in listOf("alloy", "nova", "shimmer", "echo", "fable", "onyx", "coral")
+        } ?: "Aoede"
+
+        val client = GeminiLiveClient(
+            baseHttpClient = app.httpClient,
+            apiKey = geminiKey,
+            model = model,
+            voiceName = voiceName,
+            memorySummary = memorySummary,
+            declarations = tools.declarations(),
+            onToolCall = { name, args, reply -> tools.execute(name, args, reply) },
+            onTranscript = { spoken ->
+                viewModelScope.launch { repository.appendMessage("user", spoken, providerName = "Live") }
+            },
+            onAudioLevel = { level -> _audioLevel.value = level },
+            onSpeakingChanged = { speaking ->
+                if (liveSessionActive) {
+                    _voiceState.value = if (speaking) VoiceState.SPEAKING else VoiceState.LISTENING
+                }
+            },
+            onStatus = { status ->
+                if (liveSessionActive) _statusHint.value = status
+            },
+            onEnded = { shouldRetry, reason ->
+                if (!liveSessionActive) return@GeminiLiveClient
+                liveScreenStreamJob?.cancel()
+                liveScreenStreamJob = null
+                when {
+                    reason == "retry_no_search" && liveSearchEnabled -> {
+                        liveSearchEnabled = false
+                        launchNextLiveModel(geminiKey, memorySummary)
+                    }
+                    reason == "sleep" || reason == "stopped" || reason == "idle" -> {
+                        stopGeminiLiveSession()
+                        _voiceState.value = VoiceState.IDLE
+                        _statusHint.value = null
+                    }
+                    shouldRetry -> {
+                        liveModelIndex++
+                        launchNextLiveModel(geminiKey, memorySummary)
+                    }
+                    else -> {
+                        liveModelIndex++
+                        if (liveModelIndex < liveModelsQueue.size) {
+                            launchNextLiveModel(geminiKey, memorySummary)
+                        } else {
+                            stopGeminiLiveSession()
+                            _toastEvent.tryEmit(strings.liveWsFallback)
+                            _voiceState.value = VoiceState.IDLE
+                        }
+                    }
+                }
+            }
+        )
+        liveClient = client
+        client.start(enableSearch = liveSearchEnabled)
+    }
+
+    private fun startLiveScreenStreaming() {
+        liveScreenStreamJob?.cancel()
+        liveScreenStreamJob = viewModelScope.launch(Dispatchers.IO) {
+            while (liveSessionActive && liveClient != null) {
+                if (SaraAccessibilityService.isRunning) {
+                    val shot = kotlinx.coroutines.suspendCancellableCoroutine<String?> { cont ->
+                        SaraAccessibilityService.takeScreenshotBase64 { b64 ->
+                            if (cont.isActive) cont.resumeWith(Result.success(b64))
+                        }
+                    }
+                    if (!shot.isNullOrBlank()) {
+                        liveClient?.sendVideoFrame(shot)
+                    }
+                }
+                delay(1800L)
+            }
+        }
+    }
+
+    private fun stopLiveScreenStreaming() {
+        liveScreenStreamJob?.cancel()
+        liveScreenStreamJob = null
+    }
+
+    private fun stopGeminiLiveSession() {
+        liveSessionActive = false
+        stopLiveScreenStreaming()
+        val existing = liveClient
+        liveClient = null
+        liveTools = null
+        existing?.stop(retry = false, reason = "stopped")
+        _audioLevel.value = 0f
     }
 
     private fun startVoiceListening(fastTurnTaking: Boolean) {
@@ -612,7 +799,8 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
         // Allow natural voice exit from Live Mode
         val lowerQuery = query.lowercase()
         val isStopPhrase = lowerQuery in listOf(
-            "stop listening", "exit live mode", "stop live mode", "goodbye sara", "bye sara",
+            "stop listening", "exit live mode", "stop live mode", "goodbye orion", "bye orion",
+            "goodbye sara", "bye sara",
             "থামো", "বন্ধ করো", "লাইভ বন্ধ করো", "চুপ করো"
         )
         if (isStopPhrase && prefs.liveConversationMode) {
@@ -620,7 +808,7 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
             val bye = if (prefs.language == AppLanguage.BENGALI) "ঠিক আছে, আমি থামছি। দরকার হলে ডাকবেন!" else "Okay, stopping live mode. Call me anytime."
             viewModelScope.launch {
                 repository.appendMessage("user", query)
-                repository.appendMessage("assistant", bye, providerName = "Sara")
+                repository.appendMessage("assistant", bye, providerName = "Orion")
             }
             if (prefs.autoSpeak) {
                 voiceEngine.speak(
@@ -644,7 +832,7 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
 
             if (!hasAnyKey) {
                 val hint = "${strings.noKeyBannerTitle}: ${prefs.activeProvider.displayName}"
-                repository.appendMessage("assistant", hint, providerName = "Sara")
+                repository.appendMessage("assistant", hint, providerName = "Orion")
                 _voiceState.value = VoiceState.IDLE
                 _statusHint.value = hint
                 _toastEvent.tryEmit(hint)
@@ -896,6 +1084,7 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         super.onCleared()
+        stopGeminiLiveSession()
         // Shared VoiceEngine belongs to SaraApp; only stop in-app audio if capsule service isn't running
         if (!SaraForegroundService.isRunning.value) {
             voiceEngine.stopListening()

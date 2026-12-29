@@ -568,7 +568,7 @@ class MultiProviderAiClient(baseHttpClient: OkHttpClient = OkHttpClient()) {
         }
 
         return """
-            You are Sara, a fast, intelligent, agentic personal voice assistant running natively on Android.
+            You are Orion, a fast, intelligent, agentic personal voice assistant running natively on Android.
             $langInstruction
             VOICE STYLE: Speak directly, briefly, and naturally (1-2 crisp sentences for voice speed unless detail is asked). Avoid markdown, bullet symbols, or URLs in "reply".
             AGENTIC BEHAVIOR:

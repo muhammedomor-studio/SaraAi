@@ -751,7 +751,7 @@ private fun ConversationBubble(
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
-                                text = message.providerName.ifBlank { "Sara" },
+                                text = message.providerName.ifBlank { "Orion" },
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.primary,

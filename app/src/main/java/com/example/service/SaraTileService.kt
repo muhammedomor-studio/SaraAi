@@ -34,12 +34,12 @@ class SaraTileService : TileService() {
                 ContextCompat.startForegroundService(this, startIntent)
             }.isSuccess
             if (!started) {
-                Toast.makeText(this, "Could not start Sara capsule. Open app once.", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Could not start Orion capsule. Open app once.", Toast.LENGTH_SHORT).show()
             }
             updateTileState(activeOverride = started)
             handler.postDelayed({ updateTileState() }, 600L)
         } else {
-            Toast.makeText(this, "Allow 'Display over other apps' for Sara first.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Allow 'Display over other apps' for Orion first.", Toast.LENGTH_SHORT).show()
             PermissionHelper.openOverlaySettings(this)
         }
     }
@@ -48,7 +48,7 @@ class SaraTileService : TileService() {
         val tile = qsTile ?: return
         val active = activeOverride ?: SaraForegroundService.isRunning.value
         tile.state = if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-        tile.label = "Sara"
+        tile.label = "Orion"
         tile.updateTile()
     }
 }

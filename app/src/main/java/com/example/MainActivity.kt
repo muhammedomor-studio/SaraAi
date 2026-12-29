@@ -84,8 +84,22 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        handleAssistIntent(intent)
         setContent {
             SaraAppRoot(viewModel = viewModel)
+        }
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleAssistIntent(intent)
+    }
+
+    private fun handleAssistIntent(intent: android.content.Intent?) {
+        if (intent?.getBooleanExtra(com.example.service.OrionAssistSession.EXTRA_START_VOICE, false) == true) {
+            intent.removeExtra(com.example.service.OrionAssistSession.EXTRA_START_VOICE)
+            viewModel.startFromAssist()
         }
     }
 }
@@ -316,7 +330,7 @@ private fun SaraAppRoot(viewModel: SaraViewModel) {
                                     actionLogs = actionLogs,
                                     onSaveMemory = viewModel::saveMemory,
                                     onDeleteMemory = viewModel::deleteMemory,
-                                    onExportBackup = { exportBackupLauncher.launch("sara_memories_backup.json") },
+                                    onExportBackup = { exportBackupLauncher.launch("orion_memories_backup.json") },
                                     onImportBackup = { importBackupLauncher.launch(arrayOf("application/json", "*/*")) }
                                 )
 
@@ -375,6 +389,8 @@ private fun SaraAppRoot(viewModel: SaraViewModel) {
                                     onRequestContacts = { contactsLauncher.launch(Manifest.permission.READ_CONTACTS) },
                                     onOpenOverlaySettings = { PermissionHelper.openOverlaySettings(context) },
                                     onOpenAccessibilitySettings = { PermissionHelper.openAccessibilitySettings(context) },
+                                    onOpenNotificationReaderSettings = { PermissionHelper.openNotificationListenerSettings(context) },
+                                    onOpenDefaultAssistantSettings = { PermissionHelper.openDefaultAssistantSettings(context) },
                                     onOpenBatterySettings = { PermissionHelper.openBatteryOptimizationSettings(context) }
                                 )
                             }
